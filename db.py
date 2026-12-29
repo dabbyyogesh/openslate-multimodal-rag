@@ -58,6 +58,7 @@ def init_db() -> None:
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
+                owner_id TEXT NOT NULL DEFAULT '',
                 settings_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -120,6 +121,10 @@ def init_db() -> None:
             );
             """
         )
+        # Safely migrate existing databases created before owner_id isolation
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()]
+        if "owner_id" not in cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''")
 
 
 def default_settings() -> dict[str, Any]:
@@ -166,22 +171,22 @@ def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
 
 # -------------------- Projects --------------------
 
-def create_project(name: str, description: str = "") -> dict[str, Any]:
+def create_project(name: str, description: str = "", owner_id: str = "") -> dict[str, Any]:
     now = utc_now_iso()
     project_id = str(uuid.uuid4())
     settings = default_settings()
     with get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO projects (id, name, description, settings_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO projects (id, name, description, owner_id, settings_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (project_id, name.strip(), description.strip(), json.dumps(settings), now, now),
+            (project_id, name.strip(), description.strip(), owner_id.strip(), json.dumps(settings), now, now),
         )
     return get_project(project_id)  # type: ignore[return-value]
 
 
-def list_projects(search: str = "") -> list[dict[str, Any]]:
+def list_projects(search: str = "", owner_id: str | None = None) -> list[dict[str, Any]]:
     with get_conn() as conn:
         query = """
             SELECT p.*,
@@ -189,11 +194,17 @@ def list_projects(search: str = "") -> list[dict[str, Any]]:
                    (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id) AS conversation_count
             FROM projects p
         """
+        clauses: list[str] = []
         params: list[Any] = []
+        if owner_id is not None:
+            clauses.append("p.owner_id = ?")
+            params.append(owner_id.strip())
         if search.strip():
-            query += " WHERE lower(p.name) LIKE ? OR lower(p.description) LIKE ?"
+            clauses.append("(lower(p.name) LIKE ? OR lower(p.description) LIKE ?)")
             like = f"%{search.strip().lower()}%"
             params.extend([like, like])
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
         query += " ORDER BY p.updated_at DESC"
         rows = conn.execute(query, params).fetchall()
     return [_row_to_project(r) for r in rows]

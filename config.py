@@ -27,7 +27,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 CHROMA_DIR.mkdir(parents=True, exist_ok=True)
 
-# Load .env from project root
+# Load .env from project root (local development only)
 load_dotenv(BASE_DIR / ".env")
 
 # Default Gemini free-tier models (matching multi_modal_rag.ipynb)
@@ -42,18 +42,45 @@ DEFAULT_TOP_K = 5
 MAX_UPLOAD_MB = 50
 
 
-def get_google_api_key() -> str | None:
-    """Return configured Google/Gemini API key from environment, .env, or Streamlit secrets."""
+def is_cloud_deployment() -> bool:
+    """Detect whether app is running on a public cloud host like Streamlit Cloud."""
+    if os.getenv("STREAMLIT_SHARING_MODE"):
+        return True
+    if os.getenv("BYOK_ONLY", "").lower() in ("1", "true", "yes"):
+        return True
+    return False
+
+
+def get_env_google_api_key() -> str | None:
+    """Return local .env API key for CLI scripts / optional local fallback.
+
+    NOTE: Never reads Streamlit Cloud secrets so public deployments strictly
+    require every visitor to supply their own API key (BYOK).
+    """
     load_dotenv(BASE_DIR / ".env", override=False)
-    key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-    if key:
-        return key
+    return os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or None
+
+
+def get_google_api_key() -> str | None:
+    """Return active API key: strictly per-session BYOK key in Streamlit UI."""
     try:
         import streamlit as st
 
-        return st.secrets.get("GOOGLE_API_KEY") or st.secrets.get("GEMINI_API_KEY") or None
-    except Exception:
+        session_key = (st.session_state.get("user_google_api_key") or "").strip()
+        if session_key:
+            return session_key
+        # Inside Streamlit sessions, do NOT auto-share the server's key publicly
         return None
+    except Exception:
+        return get_env_google_api_key()
+
+
+def mask_api_key(api_key: str) -> str:
+    """Return a safe masked preview of an API key for UI display."""
+    k = api_key.strip()
+    if len(k) <= 10:
+        return "•" * len(k)
+    return f"{k[:5]}...{k[-4:]}"
 
 
 def get_project_chroma_dir(project_id: str) -> Path:

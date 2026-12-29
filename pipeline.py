@@ -35,35 +35,58 @@ ProgressCallback = Callable[[str, dict[str, Any]], None]
 
 # -------------------- Gemini Helpers --------------------
 
-def _require_api_key() -> str:
-    api_key = get_google_api_key()
-    if not api_key:
+def _require_api_key(api_key: str | None = None) -> str:
+    key = (api_key or "").strip() or get_google_api_key()
+    if not key:
         raise ValueError(
-            "Missing GOOGLE_API_KEY! Add GOOGLE_API_KEY=your_key to .env "
-            "or set it in your environment (get a free key at https://aistudio.google.com/apikey)."
+            "Missing Google Gemini API key! Please enter your own API key in the main menu "
+            "(left sidebar) first. You can get a free key at https://aistudio.google.com/apikey."
         )
-    return api_key
+    return key
 
 
-def get_gemini_llm(model_name: str = DEFAULT_CHAT_MODEL, temperature: float = 0):
+def validate_gemini_api_key(api_key: str, chat_model: str = DEFAULT_CHAT_MODEL) -> tuple[bool, str]:
+    """Quickly verify a user-supplied Gemini API key without storing it anywhere."""
+    cleaned = (api_key or "").strip()
+    if len(cleaned) < 15:
+        return False, "API key looks too short. Please paste your full key from Google AI Studio."
+    try:
+        llm = get_gemini_llm(model_name=chat_model, temperature=0, api_key=cleaned)
+        llm.invoke("Reply with OK")
+        return True, "API key verified successfully!"
+    except Exception as exc:
+        msg = str(exc)
+        if "API_KEY_INVALID" in msg.upper() or "401" in msg or "403" in msg or "INVALID" in msg.upper():
+            return False, "Invalid or unauthorized API key. Please check your key in Google AI Studio."
+        return False, f"Could not verify API key: {msg[:180]}"
+
+
+def get_gemini_llm(
+    model_name: str = DEFAULT_CHAT_MODEL,
+    temperature: float = 0,
+    api_key: str | None = None,
+):
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    api_key = _require_api_key()
+    resolved_key = _require_api_key(api_key)
     return ChatGoogleGenerativeAI(
         model=model_name,
         temperature=temperature,
-        google_api_key=api_key,
+        google_api_key=resolved_key,
         timeout=90,
     )
 
 
-def get_gemini_embeddings(model_name: str = DEFAULT_EMBEDDING_MODEL):
+def get_gemini_embeddings(
+    model_name: str = DEFAULT_EMBEDDING_MODEL,
+    api_key: str | None = None,
+):
     from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
-    api_key = _require_api_key()
+    resolved_key = _require_api_key(api_key)
     return GoogleGenerativeAIEmbeddings(
         model=model_name,
-        google_api_key=api_key,
+        google_api_key=resolved_key,
     )
 
 
@@ -282,12 +305,13 @@ def create_ai_enhanced_summary(
     tables: list[str],
     images: list[str],
     chat_model: str = DEFAULT_CHAT_MODEL,
+    api_key: str | None = None,
 ) -> str:
     """Create searchable AI summary for mixed-content chunks using Google Gemini."""
     from langchain_core.messages import HumanMessage
 
     try:
-        llm = get_gemini_llm(model_name=chat_model, temperature=0)
+        llm = get_gemini_llm(model_name=chat_model, temperature=0, api_key=api_key)
 
         prompt_text = f"""You are creating a searchable description for document content retrieval.
 
@@ -336,11 +360,15 @@ SEARCHABLE DESCRIPTION:"""
 
 # -------------------- Vector Store --------------------
 
-def get_vector_store(project_id: str, embedding_model: str = DEFAULT_EMBEDDING_MODEL):
+def get_vector_store(
+    project_id: str,
+    embedding_model: str = DEFAULT_EMBEDDING_MODEL,
+    api_key: str | None = None,
+):
     from langchain_chroma import Chroma
 
     persist_dir = get_project_chroma_dir(project_id)
-    embeddings = get_gemini_embeddings(model_name=embedding_model)
+    embeddings = get_gemini_embeddings(model_name=embedding_model, api_key=api_key)
     return Chroma(
         collection_name=f"project_{project_id.replace('-', '_')}",
         embedding_function=embeddings,
@@ -349,13 +377,18 @@ def get_vector_store(project_id: str, embedding_model: str = DEFAULT_EMBEDDING_M
     )
 
 
-def delete_document_vectors(project_id: str, document_id: str, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> None:
+def delete_document_vectors(
+    project_id: str,
+    document_id: str,
+    embedding_model: str = DEFAULT_EMBEDDING_MODEL,
+    api_key: str | None = None,
+) -> None:
     """Best-effort removal of a document's vectors from ChromaDB."""
     try:
         persist_dir = get_project_chroma_dir(project_id)
         if not any(persist_dir.iterdir()):
             return
-        store = get_vector_store(project_id, embedding_model=embedding_model)
+        store = get_vector_store(project_id, embedding_model=embedding_model, api_key=api_key)
         store.delete(where={"document_id": document_id})
     except Exception:
         pass
@@ -378,12 +411,15 @@ def _embed_and_store_batches(
     embedding_model: str = DEFAULT_EMBEDDING_MODEL,
     batch_size: int = 40,
     on_batch: Callable[[int, int], None] | None = None,
+    api_key: str | None = None,
 ) -> int:
     """Embed and store chunks in ChromaDB in rate-limit-safe batches with retry."""
     from langchain_core.documents import Document
 
-    delete_document_vectors(project_id, document_id, embedding_model=embedding_model)
-    store = get_vector_store(project_id, embedding_model=embedding_model)
+    delete_document_vectors(
+        project_id, document_id, embedding_model=embedding_model, api_key=api_key
+    )
+    store = get_vector_store(project_id, embedding_model=embedding_model, api_key=api_key)
 
     total = len(chunks)
     retry_tokens = ("429", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED")
@@ -434,8 +470,10 @@ def _embed_and_store_batches(
 def vectorize_saved_chunks(
     document_id: str,
     on_progress: ProgressCallback | None = None,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """Re-run only the vectorization step using chunks already stored in SQLite."""
+    resolved_key = _require_api_key(api_key)
     doc = db.get_document(document_id)
     if not doc:
         raise ValueError(f"Document {document_id} not found.")
@@ -471,6 +509,7 @@ def vectorize_saved_chunks(
             chunks=chunks,
             embedding_model=embedding_model,
             on_batch=lambda d, t: emit("in_progress", f"Embedded {d}/{t} chunks with {embedding_model}..."),
+            api_key=resolved_key,
         )
         emit("completed", f"Stored {len(chunks)} embedded chunks in local ChromaDB")
         return db.get_document(document_id) or doc
@@ -484,8 +523,10 @@ def vectorize_saved_chunks(
 def ingest_document(
     document_id: str,
     on_progress: ProgressCallback | None = None,
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """Run the full 6-step multimodal RAG pipeline for a queued document."""
+    resolved_key = _require_api_key(api_key)
     doc = db.get_document(document_id)
     if not doc:
         raise ValueError(f"Document {document_id} not found.")
@@ -571,6 +612,7 @@ def ingest_document(
                     content_data["tables"],
                     content_data["images"],
                     chat_model=chat_model,
+                    api_key=resolved_key,
                 )
                 ai_summary_count += 1
                 if delay > 0:
@@ -620,6 +662,7 @@ def ingest_document(
                 "in_progress",
                 f"Embedded {done}/{total} chunks with {embedding_model}...",
             ),
+            api_key=resolved_key,
         )
 
         emit(
@@ -644,10 +687,12 @@ def answer_question(
     project_id: str,
     query: str,
     chat_history: list[dict[str, Any]] | None = None,
+    api_key: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Retrieve relevant multimodal chunks and generate a grounded answer via Gemini."""
     from langchain_core.messages import HumanMessage
 
+    resolved_key = _require_api_key(api_key)
     project = db.get_project(project_id)
     if not project:
         raise ValueError("Project not found.")
@@ -666,7 +711,7 @@ def answer_question(
             [],
         )
 
-    store = get_vector_store(project_id, embedding_model=embedding_model)
+    store = get_vector_store(project_id, embedding_model=embedding_model, api_key=resolved_key)
     results = store.similarity_search(query, k=top_k)
 
     chunk_ids = [r.metadata.get("chunk_id") for r in results if r.metadata.get("chunk_id")]
@@ -724,7 +769,7 @@ def answer_question(
                 }
             )
 
-    llm = get_gemini_llm(model_name=chat_model, temperature=0)
+    llm = get_gemini_llm(model_name=chat_model, temperature=0, api_key=resolved_key)
     response = invoke_with_retry(llm, [HumanMessage(content=message_content)])
     answer_text = extract_response_text(response)
 

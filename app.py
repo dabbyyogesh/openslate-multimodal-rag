@@ -11,6 +11,7 @@ import html
 import inspect
 import os
 import re
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,8 +25,8 @@ from config import (
     DEFAULT_CHAT_MODEL,
     DEFAULT_EMBEDDING_MODEL,
     MAX_UPLOAD_MB,
-    get_google_api_key,
     get_project_upload_dir,
+    mask_api_key,
 )
 from styles import OPENSLATE_CSS
 
@@ -90,10 +91,53 @@ def _init_state() -> None:
         "trigger_pipeline_modal": False,
         "trigger_delete_project_id": None,
         "auto_run_doc_id": None,
+        "user_google_api_key": "",
+        "api_key_feedback": None,
+        "owner_id": str(uuid.uuid4()),
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _active_api_key() -> str:
+    return (st.session_state.get("user_google_api_key") or "").strip()
+
+
+def _has_api_key() -> bool:
+    return bool(_active_api_key())
+
+
+def _active_owner_id() -> str:
+    return st.session_state["owner_id"]
+
+
+def _save_and_verify_api_key(raw_key: str) -> None:
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        st.session_state.api_key_feedback = ("error", "Please paste your Gemini API key first.")
+        return
+    with st.spinner("Verifying your Gemini API key..."):
+        ok, msg = pipeline.validate_gemini_api_key(cleaned)
+    if ok:
+        st.session_state.user_google_api_key = cleaned
+        st.session_state.api_key_feedback = ("success", msg)
+    else:
+        st.session_state.api_key_feedback = ("error", msg)
+
+
+def _clear_api_key() -> None:
+    st.session_state.user_google_api_key = ""
+    st.session_state.api_key_feedback = ("info", "API key removed from this browser session.")
+
+
+def _get_owned_project(project_id: str) -> dict[str, Any] | None:
+    proj = db.get_project(project_id)
+    if not proj:
+        return None
+    if proj.get("owner_id", "") != _active_owner_id():
+        return None
+    return proj
 
 
 _init_state()
@@ -252,7 +296,7 @@ def _create_project_form_body() -> None:
             if not name.strip():
                 st.warning("Please fill in the project name field.")
             else:
-                proj = db.create_project(name=name, description=desc)
+                proj = db.create_project(name=name, description=desc, owner_id=_active_owner_id())
                 st.session_state.trigger_create_project = False
                 go_project(proj["id"])
                 st.rerun()
@@ -322,7 +366,9 @@ def _run_ingestion_with_live_ui(doc_id: str) -> None:
             progress_bar.progress(step_weights.get(step, 0.25))
 
     try:
-        pipeline.ingest_document(doc_id, on_progress=on_progress)
+        pipeline.ingest_document(
+            doc_id, on_progress=on_progress, api_key=_active_api_key()
+        )
         progress_bar.progress(1.0)
         status_box.success("Pipeline completed successfully! Switch to **View Chunks** to inspect.")
         st.session_state.pipeline_tab = "View Chunks"
@@ -560,7 +606,7 @@ def _pipeline_modal_body(doc_id: str) -> None:
                 ):
                     with st.spinner("Embedding saved chunks in batches..."):
                         try:
-                            pipeline.vectorize_saved_chunks(doc_id)
+                            pipeline.vectorize_saved_chunks(doc_id, api_key=_active_api_key())
                             st.session_state.pipeline_tab = "View Chunks"
                             st.success("Vectorization completed!")
                         except Exception as exc:
@@ -586,8 +632,8 @@ def _pipeline_modal_body(doc_id: str) -> None:
                     _run_ingestion_with_live_ui(doc_id)
                     st.rerun()
             with c_info:
-                if not get_google_api_key():
-                    st.warning("Set `GOOGLE_API_KEY` in `.env` before running the pipeline.")
+                if not _has_api_key():
+                    st.warning("Enter your Google Gemini API key in the main menu (left sidebar) first.")
             with c_close:
                 if st.button("Close", key=f"close_pipe_a_{doc_id}", use_container_width=True):
                     _dismiss_pipeline_modal()
@@ -689,7 +735,7 @@ else:
 
 
 def _delete_project_modal_body(project_id: str) -> None:
-    proj = db.get_project(project_id)
+    proj = _get_owned_project(project_id)
     if not proj:
         _dismiss_delete_project_modal()
         st.rerun()
@@ -739,7 +785,7 @@ else:
             _delete_project_modal_body(project_id)
 
 
-# -------------------- Sidebar --------------------
+# -------------------- Sidebar (Main Menu + BYOK API Key) --------------------
 
 def render_sidebar() -> None:
     with st.sidebar:
@@ -747,48 +793,131 @@ def render_sidebar() -> None:
             '<div class="os-brand">◈ OpenSlate</div>',
             unsafe_allow_html=True,
         )
-        if st.button("＋ New project", use_container_width=True, key="sb_new_project"):
-            st.session_state.trigger_create_project = True
-            st.rerun()
-        if st.button("💼 Projects", use_container_width=True, key="sb_projects"):
-            go_projects()
-            st.rerun()
 
-        projects = db.list_projects()
-        if projects:
-            st.markdown('<div class="os-muted-label">Recent</div>', unsafe_allow_html=True)
-            for proj in projects[:8]:
-                active = st.session_state.project_id == proj["id"]
-                label = f"▸ {proj['name']}" if active else f"📁 {proj['name']}"
-                if st.button(
-                    label,
-                    use_container_width=True,
-                    key=f"sb_proj_{proj['id']}",
-                    type="secondary",
-                ):
-                    go_project(proj["id"])
-                    st.rerun()
-
-        st.markdown("<div style='height:1.5rem;'></div>", unsafe_allow_html=True)
-        st.divider()
-        api_ok = bool(get_google_api_key())
-        if api_ok:
+        # Bring-Your-Own-Key (BYOK) section right in the main menu
+        st.markdown('<div class="os-muted-label" style="margin-top:0.1rem;">Gemini API Key</div>', unsafe_allow_html=True)
+        active_key = _active_api_key()
+        if active_key:
             st.markdown(
-                '<span class="os-badge os-badge-ready">● Gemini API key loaded</span>',
+                f'<span class="os-badge os-badge-ready">● Key active ({html.escape(mask_api_key(active_key))})</span>',
                 unsafe_allow_html=True,
             )
+            st.caption("Private to this browser session only.")
+            with st.expander("Change / remove key", expanded=False):
+                new_key = st.text_input(
+                    "New Gemini API key",
+                    type="password",
+                    placeholder="Paste new API key...",
+                    label_visibility="collapsed",
+                    key="sb_replace_api_key",
+                )
+                k1, k2 = st.columns(2)
+                with k1:
+                    if st.button("Save", use_container_width=True, key="sb_save_new_key"):
+                        _save_and_verify_api_key(new_key)
+                        st.rerun()
+                with k2:
+                    if st.button("Clear", use_container_width=True, key="sb_clear_key"):
+                        _clear_api_key()
+                        st.rerun()
         else:
             st.markdown(
-                '<span class="os-badge os-badge-failed">● Missing GOOGLE_API_KEY</span>',
+                '<span class="os-badge os-badge-queued">● API key required</span>',
                 unsafe_allow_html=True,
             )
-            st.caption("Add `GOOGLE_API_KEY=...` to `.env` in this folder.")
+            entered_key = st.text_input(
+                "Enter Gemini API key",
+                type="password",
+                placeholder="Paste your Gemini API key...",
+                label_visibility="collapsed",
+                key="sb_api_key_input",
+            )
+            if st.button("✓ Verify & Connect Key", type="primary", use_container_width=True, key="sb_connect_key"):
+                _save_and_verify_api_key(entered_key)
+                st.rerun()
+            st.caption(
+                "Free key: [Google AI Studio](https://aistudio.google.com/apikey) • "
+                "Never saved on the server."
+            )
+
+        fb = st.session_state.get("api_key_feedback")
+        if fb:
+            kind, msg = fb
+            if kind == "success":
+                st.success(msg)
+            elif kind == "error":
+                st.error(msg)
+            else:
+                st.info(msg)
+            st.session_state.api_key_feedback = None
+
+        st.divider()
+
+        if _has_api_key():
+            if st.button("＋ New project", use_container_width=True, key="sb_new_project"):
+                st.session_state.trigger_create_project = True
+                st.rerun()
+            if st.button("💼 Projects", use_container_width=True, key="sb_projects"):
+                go_projects()
+                st.rerun()
+
+            projects = db.list_projects(owner_id=_active_owner_id())
+            if projects:
+                st.markdown('<div class="os-muted-label">Recent</div>', unsafe_allow_html=True)
+                for proj in projects[:8]:
+                    active = st.session_state.project_id == proj["id"]
+                    label = f"▸ {proj['name']}" if active else f"📁 {proj['name']}"
+                    if st.button(
+                        label,
+                        use_container_width=True,
+                        key=f"sb_proj_{proj['id']}",
+                        type="secondary",
+                    ):
+                        go_project(proj["id"])
+                        st.rerun()
+        else:
+            st.caption("Connect your Gemini API key above to unlock projects & chat.")
+
+
+# -------------------- API Key Welcome Gate --------------------
+
+def render_api_key_gate() -> None:
+    st.markdown(
+        """
+        <div class="os-empty" style="max-width:620px;margin:2.5rem auto 1.25rem auto;padding:2.4rem 1.8rem;">
+            <div class="os-empty-icon">🔑</div>
+            <div class="os-empty-title" style="font-size:1.35rem;">Connect your Google Gemini API Key</div>
+            <div class="os-empty-text" style="max-width:460px;margin-top:0.5rem;">
+                OpenSlate uses <strong>Bring Your Own Key (BYOK)</strong> so everyone on this public app uses their own quota and gets an isolated private workspace.
+                Your key stays strictly in your current browser session and is <strong>never saved on the server</strong>.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    _, mid, _ = st.columns([0.8, 2.0, 0.8])
+    with mid:
+        main_key = st.text_input(
+            "Google Gemini API Key",
+            type="password",
+            placeholder="Paste your key (e.g., AIza... or AQ....)",
+            key="main_api_key_input",
+        )
+        if st.button("✨ Verify & Unlock OpenSlate", type="primary", use_container_width=True, key="main_connect_key"):
+            _save_and_verify_api_key(main_key)
+            st.rerun()
+        st.markdown(
+            '<div style="text-align:center;color:#8b92a0;font-size:0.84rem;margin-top:0.65rem;">'
+            'Need a free key? <a href="https://aistudio.google.com/apikey" target="_blank" style="color:#60a5fa;">Create one at Google AI Studio</a>'
+            "</div>",
+            unsafe_allow_html=True,
+        )
 
 
 # -------------------- Page 1: Projects Dashboard --------------------
 
 def render_projects_page() -> None:
-    all_projects = db.list_projects()
+    all_projects = db.list_projects(owner_id=_active_owner_id())
     h_left, h_right = st.columns([3.2, 1.3])
     with h_left:
         st.markdown('<h1 class="os-page-title">Projects</h1>', unsafe_allow_html=True)
@@ -822,7 +951,7 @@ def render_projects_page() -> None:
         )
         st.session_state.project_view_mode = "grid" if mode == "⊞" else "list"
 
-    projects = db.list_projects(search=search)
+    projects = db.list_projects(search=search, owner_id=_active_owner_id())
 
     st.markdown('<div class="os-section-label">Recent projects</div>', unsafe_allow_html=True)
     if not projects:
@@ -960,7 +1089,7 @@ def _handle_url_add(project_id: str, url: str) -> None:
 
 
 def render_project_page(project_id: str) -> None:
-    project = db.get_project(project_id)
+    project = _get_owned_project(project_id)
     if not project:
         go_projects()
         st.rerun()
@@ -1104,6 +1233,7 @@ def render_project_page(project_id: str) -> None:
                                 project_id,
                                 doc["id"],
                                 embedding_model=project["settings"].get("embedding_model", DEFAULT_EMBEDDING_MODEL),
+                                api_key=_active_api_key(),
                             )
                             # Delete local file if applicable
                             if doc["source_type"] != "url":
@@ -1198,7 +1328,7 @@ def _render_sources_expander(sources: list[dict[str, Any]]) -> None:
 
 
 def render_chat_page(project_id: str, chat_id: str) -> None:
-    project = db.get_project(project_id)
+    project = _get_owned_project(project_id)
     conv = db.get_conversation(chat_id)
     if not project or not conv:
         go_projects()
@@ -1268,6 +1398,7 @@ def render_chat_page(project_id: str, chat_id: str) -> None:
                         project_id=project_id,
                         query=prompt,
                         chat_history=messages,
+                        api_key=_active_api_key(),
                     )
                 except Exception as exc:
                     answer_text = f"Sorry, I encountered an error while generating the answer:\n\n`{exc}`"
@@ -1284,7 +1415,9 @@ def render_chat_page(project_id: str, chat_id: str) -> None:
 
 render_sidebar()
 
-if st.session_state.view == "projects":
+if not _has_api_key():
+    render_api_key_gate()
+elif st.session_state.view == "projects":
     render_projects_page()
 elif st.session_state.view == "project" and st.session_state.project_id:
     render_project_page(st.session_state.project_id)
@@ -1294,10 +1427,11 @@ else:
     go_projects()
     render_projects_page()
 
-# Render active modals on top
-if st.session_state.get("trigger_create_project"):
-    show_create_project_modal()
-elif st.session_state.get("trigger_delete_project_id"):
-    show_delete_project_modal(st.session_state.trigger_delete_project_id)
-elif st.session_state.get("trigger_pipeline_modal") and st.session_state.get("pipeline_doc_id"):
-    show_pipeline_modal(st.session_state.pipeline_doc_id)
+# Render active modals on top (only when key is connected)
+if _has_api_key():
+    if st.session_state.get("trigger_create_project"):
+        show_create_project_modal()
+    elif st.session_state.get("trigger_delete_project_id"):
+        show_delete_project_modal(st.session_state.trigger_delete_project_id)
+    elif st.session_state.get("trigger_pipeline_modal") and st.session_state.get("pipeline_doc_id"):
+        show_pipeline_modal(st.session_state.pipeline_doc_id)
