@@ -1,0 +1,16 @@
+# OpenSlate Multimodal RAG (Streamlit + Unstructured + Google Gemini + ChromaDB)
+streamlit>=1.37.0
+python-dotenv>=1.0.1
+
+# Document parsing (PDF, DOCX, CSV, HTML)
+unstructured[all-docs]>=0.15.0
+unstructured-inference>=0.7.0
+python-magic-bin>=0.4.14; platform_system == "Windows"
+
+# LangChain + Gemini (free tier) + ChromaDB
+langchain>=0.3.0
+langchain-core>=0.3.0
+langchain-community>=0.3.0
+langchain-google-genai>=2.0.0
+langchain-chroma>=0.1.4
+chromadb>=0.5.0
