@@ -1,0 +1,8 @@
+# Optional Local / High-RAM Extras for Unstructured.io hi_res mode
+# Install alongside requirements.txt: pip install -r requirements-local.txt
+-r requirements.txt
+unstructured[all-docs]>=0.15.0
+unstructured-inference>=0.7.0
+python-magic-bin>=0.4.14; platform_system == "Windows"
+langchain>=0.3.0
+langchain-community>=0.3.0

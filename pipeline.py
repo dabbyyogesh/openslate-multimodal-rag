@@ -9,9 +9,12 @@ Faithfully mirrors the logic from multi_modal_rag.ipynb and extends it to suppor
 
 from __future__ import annotations
 
+import base64
 import csv
 import html
+import io
 import json
+import re
 import shutil
 import time
 import uuid
@@ -26,6 +29,7 @@ from config import (
     DEFAULT_MAX_CHARS,
     DEFAULT_NEW_AFTER_N_CHARS,
     DEFAULT_TOP_K,
+    default_pdf_parser_mode,
     get_google_api_key,
     get_project_chroma_dir,
 )
@@ -121,7 +125,420 @@ def invoke_with_retry(llm: Any, messages: list[Any], max_retries: int = 4, base_
                 raise
 
 
-# -------------------- Source Partitioning --------------------
+# -------------------- Lightweight Pure-Python + Gemini Vision Parsers --------------------
+
+def _split_text_to_chunks(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[str]:
+    """Split text cleanly by paragraphs/lines without cutting words in half."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    parts: list[str] = []
+    paragraphs = re.split(r"\n{2,}", cleaned)
+    current = ""
+    for para in paragraphs:
+        p = para.strip()
+        if not p:
+            continue
+        if len(p) > max_chars:
+            if current:
+                parts.append(current.strip())
+                current = ""
+            # Fallback to line split, then hard slice
+            line_buf = ""
+            for line in p.splitlines():
+                if len(line_buf) + len(line) + 1 <= max_chars:
+                    line_buf = f"{line_buf}\n{line}".strip()
+                else:
+                    if line_buf:
+                        parts.append(line_buf)
+                    if len(line) > max_chars:
+                        for i in range(0, len(line), max_chars):
+                            parts.append(line[i : i + max_chars])
+                        line_buf = ""
+                    else:
+                        line_buf = line
+            if line_buf:
+                parts.append(line_buf)
+        elif len(current) + len(p) + 2 <= max_chars:
+            current = f"{current}\n\n{p}".strip()
+        else:
+            if current:
+                parts.append(current.strip())
+            current = p
+    if current:
+        parts.append(current.strip())
+    return parts
+
+
+def _render_pdf_page_jpeg_b64(pdf_path: Path, page_index: int, max_width: int = 1280) -> str:
+    """Render a single PDF page to a compact JPEG base64 string with minimal RAM."""
+    import pypdfium2 as pdfium
+
+    pdf_doc = pdfium.PdfDocument(str(pdf_path))
+    try:
+        page = pdf_doc[page_index]
+        bitmap = page.render(scale=1.5)
+        pil_img = bitmap.to_pil().convert("RGB")
+        if pil_img.width > max_width:
+            ratio = max_width / float(pil_img.width)
+            pil_img = pil_img.resize((max_width, max(1, int(pil_img.height * ratio))))
+        buf = io.BytesIO()
+        pil_img.save(buf, format="JPEG", quality=78, optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        bitmap.close()
+        page.close()
+        return b64
+    finally:
+        pdf_doc.close()
+
+
+def _transcribe_page_with_gemini(
+    image_b64: str,
+    page_num: int,
+    chat_model: str,
+    api_key: str,
+) -> tuple[str, list[str]]:
+    """Use Gemini Vision to transcribe a scanned/visual PDF page + extract HTML tables."""
+    from langchain_core.messages import HumanMessage
+
+    llm = get_gemini_llm(model_name=chat_model, temperature=0, api_key=api_key)
+    prompt = (
+        f"Analyze Page {page_num} of this document image accurately.\n"
+        "1. Transcribe ALL visible text, headings, numbers, dates, and footnotes verbatim.\n"
+        "2. If there are ANY tables, reproduce each table accurately as valid HTML "
+        "(using <table>, <thead>, <tbody>, <tr>, <th>, <td>).\n"
+        "3. If there are charts, diagrams, stamps, or figures, describe their exact content "
+        "and data points thoroughly.\n"
+        "Do not omit rows, columns, or small print."
+    )
+    message = HumanMessage(
+        content=[
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
+        ]
+    )
+    response = invoke_with_retry(llm, [message])
+    text_out = extract_response_text(response)
+    tables_html = re.findall(r"<table[\s\S]*?</table>", text_out, flags=re.IGNORECASE)
+    return text_out, tables_html
+
+
+def _page_has_substantial_images(page: Any, min_bytes: int = 15000) -> bool:
+    """Return True if a PDF page contains non-trivial embedded images (not tiny icons/stamps)."""
+    try:
+        imgs = getattr(page, "images", None)
+        if not imgs:
+            return False
+        for img in imgs:
+            data = getattr(img, "data", b"")
+            if data and len(data) >= min_bytes:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _ingest_lightweight_source(
+    doc: dict[str, Any],
+    settings: dict[str, Any],
+    api_key: str,
+    emit: Callable[..., None],
+    update_summarised: Callable[[int], None],
+) -> list[dict[str, Any]]:
+    """Ultra-low-RAM ingestion path for PDF (Gemini Vision), DOCX, CSV, and URL."""
+    stype = doc["source_type"].lower()
+    src = doc["source_location"]
+    max_chars = int(settings.get("max_characters", DEFAULT_MAX_CHARS))
+    chat_model = settings.get("chat_model", DEFAULT_CHAT_MODEL)
+    delay = float(settings.get("request_delay_seconds", 1.5))
+
+    raw_items: list[dict[str, Any]] = []
+    element_count = 0
+
+    if stype == "pdf":
+        from pypdf import PdfReader
+
+        file_path = Path(src)
+        if not file_path.exists():
+            raise FileNotFoundError(f"PDF not found at: {file_path}")
+        reader = PdfReader(str(file_path))
+        total_pages = len(reader.pages)
+        element_count = total_pages
+        vision_pages = 0
+
+        # Step 1: Partition text per page + flag pages needing Gemini Vision
+        page_drafts: list[dict[str, Any]] = []
+        for idx, page in enumerate(reader.pages):
+            pnum = idx + 1
+            text = (page.extract_text() or "").strip()
+            needs_vision = len(text) < 150 or _page_has_substantial_images(page)
+            page_drafts.append(
+                {
+                    "page_number": pnum,
+                    "page_index": idx,
+                    "text": text,
+                    "needs_vision": needs_vision,
+                }
+            )
+
+        vision_total = sum(1 for p in page_drafts if p["needs_vision"])
+        emit(
+            "partitioning",
+            "completed",
+            f"Read {total_pages} PDF pages with lightweight pypdf "
+            f"({vision_total} scanned/visual page{'s' if vision_total != 1 else ''} queued for Gemini Vision)",
+            element_count=total_pages,
+        )
+
+        # Step 2: Chunk text pages cleanly (while reserving 1 chunk per vision page)
+        for p in page_drafts:
+            if p["needs_vision"]:
+                raw_items.append(
+                    {
+                        "page_number": p["page_number"],
+                        "page_index": p["page_index"],
+                        "text": p["text"],
+                        "tables": [],
+                        "images": [],
+                        "needs_vision": True,
+                        "types": ["text", "image"],
+                    }
+                )
+            else:
+                for piece in _split_text_to_chunks(p["text"], max_chars=max_chars):
+                    raw_items.append(
+                        {
+                            "page_number": p["page_number"],
+                            "text": piece,
+                            "tables": [],
+                            "images": [],
+                            "needs_vision": False,
+                            "types": ["text"],
+                        }
+                    )
+
+        emit(
+            "chunking",
+            "completed",
+            f"Created {len(raw_items)} chunks (max {max_chars} chars, low-RAM mode)",
+            chunk_count=len(raw_items),
+            summarised_count=0,
+        )
+
+        # Step 3: Run Gemini Vision on scanned / image pages only
+        processed: list[dict[str, Any]] = []
+        total_chunks = len(raw_items)
+        for idx, item in enumerate(raw_items):
+            cur = idx + 1
+            if item["needs_vision"]:
+                emit(
+                    "summarisation",
+                    "in_progress",
+                    f"Processing chunk {cur}/{total_chunks} (Gemini Vision on Page {item['page_number']}...)",
+                    summarised_count=idx,
+                )
+                try:
+                    img_b64 = _render_pdf_page_jpeg_b64(file_path, item["page_index"])
+                    vision_text, tables_html = _transcribe_page_with_gemini(
+                        img_b64, item["page_number"], chat_model=chat_model, api_key=api_key
+                    )
+                    item["images"] = [img_b64]
+                    item["tables"] = tables_html
+                    item_types = ["text", "image"]
+                    if tables_html:
+                        item_types.append("table")
+                    item["types"] = item_types
+                    combined_raw = (
+                        f"{item['text']}\n\n{vision_text}".strip() if item["text"] else vision_text
+                    )
+                    processed.append(
+                        {
+                            "id": str(uuid.uuid4()),
+                            "chunk_index": idx,
+                            "page_number": item["page_number"],
+                            "types": item_types,
+                            "enhanced_content": vision_text or combined_raw,
+                            "raw_text": combined_raw,
+                            "tables_html": tables_html,
+                            "images_base64": [img_b64],
+                            "has_ai_summary": True,
+                        }
+                    )
+                    vision_pages += 1
+                    if delay > 0:
+                        time.sleep(delay)
+                except Exception as exc:
+                    fallback = item["text"] or f"[Page {item['page_number']} image analysis failed: {exc}]"
+                    processed.append(
+                        {
+                            "id": str(uuid.uuid4()),
+                            "chunk_index": idx,
+                            "page_number": item["page_number"],
+                            "types": ["text"],
+                            "enhanced_content": fallback,
+                            "raw_text": fallback,
+                            "tables_html": [],
+                            "images_base64": [],
+                            "has_ai_summary": False,
+                        }
+                    )
+            else:
+                emit(
+                    "summarisation",
+                    "in_progress",
+                    f"Processing chunk {cur}/{total_chunks} (text page)",
+                    summarised_count=idx,
+                )
+                processed.append(
+                    {
+                        "id": str(uuid.uuid4()),
+                        "chunk_index": idx,
+                        "page_number": item["page_number"],
+                        "types": ["text"],
+                        "enhanced_content": item["text"],
+                        "raw_text": item["text"],
+                        "tables_html": [],
+                        "images_base64": [],
+                        "has_ai_summary": False,
+                    }
+                )
+            update_summarised(cur)
+
+        emit(
+            "summarisation",
+            "completed",
+            f"Processed {total_chunks}/{total_chunks} chunks ({vision_pages} pages analyzed with Gemini Vision)",
+            summarised_count=total_chunks,
+        )
+        return processed
+
+    if stype == "docx":
+        import docx as python_docx
+
+        file_path = Path(src)
+        if not file_path.exists():
+            raise FileNotFoundError(f"DOCX not found at: {file_path}")
+        d = python_docx.Document(str(file_path))
+        paragraphs = [p.text.strip() for p in d.paragraphs if p.text and p.text.strip()]
+        tables_html: list[str] = []
+        for tbl in d.tables:
+            rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
+            if not rows:
+                continue
+            thead = "<thead><tr>" + "".join(f"<th>{html.escape(c)}</th>" for c in rows[0]) + "</tr></thead>"
+            tbody = "".join(
+                "<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>"
+                for r in rows[1:]
+            )
+            tables_html.append(f"<table>{thead}<tbody>{tbody}</tbody></table>")
+        element_count = len(paragraphs) + len(tables_html)
+        emit("partitioning", "completed", f"Extracted {len(paragraphs)} paragraphs & {len(tables_html)} tables (python-docx)", element_count=element_count)
+
+        for piece in _split_text_to_chunks("\n\n".join(paragraphs), max_chars=max_chars):
+            raw_items.append({"text": piece, "tables": [], "types": ["text"]})
+        for t_i, t_html in enumerate(tables_html, start=1):
+            raw_items.append({"text": f"Table {t_i}:\n{re.sub('<[^>]+>', ' ', t_html)}", "tables": [t_html], "types": ["text", "table"]})
+
+    elif stype == "csv":
+        file_path = Path(src)
+        if not file_path.exists():
+            raise FileNotFoundError(f"CSV not found at: {file_path}")
+        with open(file_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            all_rows = list(csv.reader(f))
+        if not all_rows:
+            raise ValueError("CSV file is empty.")
+        header = all_rows[0]
+        data_rows = all_rows[1:]
+        batch_rows = 40
+        element_count = len(data_rows) or 1
+        for start in range(0, max(1, len(data_rows)), batch_rows):
+            chunk_rows = data_rows[start : start + batch_rows]
+            thead = "<thead><tr>" + "".join(f"<th>{html.escape(c)}</th>" for c in header) + "</tr></thead>"
+            tbody = "".join(
+                "<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>"
+                for r in chunk_rows
+            )
+            t_html = f"<table>{thead}<tbody>{tbody}</tbody></table>"
+            raw_lines = [", ".join(header)] + [", ".join(r) for r in chunk_rows]
+            raw_items.append({"text": "\n".join(raw_lines), "tables": [t_html], "types": ["text", "table"]})
+        emit("partitioning", "completed", f"Parsed {len(data_rows)} CSV rows into {len(raw_items)} table chunk(s)", element_count=element_count)
+
+    elif stype == "url":
+        from bs4 import BeautifulSoup
+
+        raw_html = _fetch_url_html(src)
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for tag in soup(["script", "style", "noscript", "svg", "nav", "footer"]):
+            tag.decompose()
+        tables_html = [str(t) for t in soup.find_all("table")[:10]]
+        page_text = soup.get_text(separator="\n", strip=True)
+        if not page_text:
+            raise ValueError("No readable text found at this URL.")
+        element_count = len(page_text.splitlines())
+        emit("partitioning", "completed", f"Extracted {element_count} lines & {len(tables_html)} tables from webpage", element_count=element_count)
+        for piece in _split_text_to_chunks(page_text, max_chars=max_chars):
+            raw_items.append({"text": piece, "tables": [], "types": ["text"]})
+        for t_html in tables_html:
+            raw_items.append({"text": re.sub("<[^>]+>", " ", t_html)[:max_chars], "tables": [t_html], "types": ["text", "table"]})
+    else:
+        raise ValueError(f"Unsupported source type: {stype}")
+
+    if not raw_items:
+        raise ValueError("No readable content was extracted from this source.")
+
+    emit("chunking", "completed", f"Created {len(raw_items)} chunks (lightweight mode)", chunk_count=len(raw_items), summarised_count=0)
+
+    processed = []
+    total_chunks = len(raw_items)
+    ai_count = 0
+    for idx, item in enumerate(raw_items):
+        cur = idx + 1
+        has_tables = bool(item["tables"])
+        emit(
+            "summarisation",
+            "in_progress",
+            f"Processing chunk {cur}/{total_chunks}" + (" (creating Gemini summary...)" if has_tables else " (text only)"),
+            summarised_count=idx,
+        )
+        if has_tables:
+            enhanced = create_ai_enhanced_summary(item["text"], item["tables"], [], chat_model=chat_model, api_key=api_key)
+            ai_count += 1
+            if delay > 0:
+                time.sleep(delay)
+        else:
+            enhanced = item["text"]
+        processed.append(
+            {
+                "id": str(uuid.uuid4()),
+                "chunk_index": idx,
+                "page_number": 1,
+                "types": item["types"],
+                "enhanced_content": enhanced,
+                "raw_text": item["text"],
+                "tables_html": item["tables"],
+                "images_base64": [],
+                "has_ai_summary": has_tables,
+            }
+        )
+        update_summarised(cur)
+
+    emit("summarisation", "completed", f"Processed {total_chunks}/{total_chunks} chunks ({ai_count} AI-enhanced)", summarised_count=total_chunks)
+    return processed
+
+
+def _has_unstructured() -> bool:
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("unstructured") is not None
+    except Exception:
+        return False
+
+
+# -------------------- Unstructured Source Partitioning (Local hi_res) --------------------
 
 def _csv_to_html_table(file_path: Path, max_rows: int = 200) -> str:
     rows: list[list[str]] = []
@@ -538,6 +955,7 @@ def ingest_document(
     chat_model = settings.get("chat_model", DEFAULT_CHAT_MODEL)
     embedding_model = settings.get("embedding_model", DEFAULT_EMBEDDING_MODEL)
     delay = float(settings.get("request_delay_seconds", 1.5))
+    pdf_parser_mode = settings.get("pdf_parser_mode", default_pdf_parser_mode())
 
     step_states = dict(doc.get("step_states") or {})
     for key in ("upload", "queued"):
@@ -561,86 +979,111 @@ def ingest_document(
             on_progress(step, {"status": status, "message": message, **extra})
 
     try:
-        # 1. Partitioning
-        emit("partitioning", "in_progress", f"Extracting elements from {doc['source_type'].upper()} source...")
-        elements, note = partition_source(doc["source_type"], doc["source_location"])
-        if not elements:
-            raise ValueError("No readable content was extracted from this source.")
-        emit("partitioning", "completed", note, element_count=len(elements))
-
-        # 2. Chunking
-        emit("chunking", "in_progress", "Creating title-based semantic chunks...")
-        raw_chunks = create_chunks(
-            elements,
-            max_characters=settings.get("max_characters", DEFAULT_MAX_CHARS),
-            new_after_n_chars=settings.get("new_after_n_chars", DEFAULT_NEW_AFTER_N_CHARS),
-            combine_text_under_n_chars=settings.get(
-                "combine_text_under_n_chars", DEFAULT_COMBINE_UNDER_N_CHARS
-            ),
-        )
-        if not raw_chunks:
-            raise ValueError("Chunking produced zero chunks.")
-        emit(
-            "chunking",
-            "completed",
-            f"Created {len(raw_chunks)} chunks (max {settings.get('max_characters', DEFAULT_MAX_CHARS)} chars)",
-            chunk_count=len(raw_chunks),
-            summarised_count=0,
+        use_lightweight = (
+            (doc["source_type"].lower() == "pdf" and pdf_parser_mode == "gemini_vision")
+            or not _has_unstructured()
         )
 
-        # 3. AI Summarisation (Gemini Vision for tables/images)
-        processed_chunks: list[dict[str, Any]] = []
-        total_chunks = len(raw_chunks)
-        ai_summary_count = 0
-
-        for idx, raw_chunk in enumerate(raw_chunks):
-            current_num = idx + 1
-            content_data = separate_content_types(raw_chunk)
-            has_multimodal = bool(content_data["tables"] or content_data["images"])
-
-            emit(
-                "summarisation",
-                "in_progress",
-                f"Processing chunk {current_num}/{total_chunks}"
-                + (" (creating Gemini summary...)" if has_multimodal else " (text only)"),
-                summarised_count=idx,
+        if use_lightweight:
+            emit("partitioning", "in_progress", f"Extracting {doc['source_type'].upper()} in lightweight mode...")
+            processed_chunks = _ingest_lightweight_source(
+                doc=doc,
+                settings=settings,
+                api_key=resolved_key,
+                emit=emit,
+                update_summarised=lambda n: db.update_document_progress(document_id, summarised_count=n),
             )
+        else:
+            # 1. Partitioning (Unstructured hi_res)
+            emit("partitioning", "in_progress", f"Extracting elements from {doc['source_type'].upper()} source...")
+            try:
+                elements, note = partition_source(doc["source_type"], doc["source_location"])
+                if not elements:
+                    raise ValueError("No readable content was extracted from this source.")
+                emit("partitioning", "completed", note, element_count=len(elements))
 
-            if has_multimodal:
-                enhanced_content = create_ai_enhanced_summary(
-                    content_data["text"],
-                    content_data["tables"],
-                    content_data["images"],
-                    chat_model=chat_model,
-                    api_key=resolved_key,
+                # 2. Chunking
+                emit("chunking", "in_progress", "Creating title-based semantic chunks...")
+                raw_chunks = create_chunks(
+                    elements,
+                    max_characters=settings.get("max_characters", DEFAULT_MAX_CHARS),
+                    new_after_n_chars=settings.get("new_after_n_chars", DEFAULT_NEW_AFTER_N_CHARS),
+                    combine_text_under_n_chars=settings.get(
+                        "combine_text_under_n_chars", DEFAULT_COMBINE_UNDER_N_CHARS
+                    ),
                 )
-                ai_summary_count += 1
-                if delay > 0:
-                    time.sleep(delay)
-            else:
-                enhanced_content = content_data["text"]
+                if not raw_chunks:
+                    raise ValueError("Chunking produced zero chunks.")
+                emit(
+                    "chunking",
+                    "completed",
+                    f"Created {len(raw_chunks)} chunks (max {settings.get('max_characters', DEFAULT_MAX_CHARS)} chars)",
+                    chunk_count=len(raw_chunks),
+                    summarised_count=0,
+                )
 
-            processed_chunks.append(
-                {
-                    "id": str(uuid.uuid4()),
-                    "chunk_index": idx,
-                    "page_number": content_data["page_number"],
-                    "types": content_data["types"],
-                    "enhanced_content": enhanced_content,
-                    "raw_text": content_data["text"],
-                    "tables_html": content_data["tables"],
-                    "images_base64": content_data["images"],
-                    "has_ai_summary": has_multimodal,
-                }
-            )
-            db.update_document_progress(document_id, summarised_count=current_num)
+                # 3. AI Summarisation (Gemini Vision for tables/images)
+                processed_chunks = []
+                total_chunks = len(raw_chunks)
+                ai_summary_count = 0
 
-        emit(
-            "summarisation",
-            "completed",
-            f"Processed {total_chunks}/{total_chunks} chunks ({ai_summary_count} AI-enhanced for tables/images)",
-            summarised_count=total_chunks,
-        )
+                for idx, raw_chunk in enumerate(raw_chunks):
+                    current_num = idx + 1
+                    content_data = separate_content_types(raw_chunk)
+                    has_multimodal = bool(content_data["tables"] or content_data["images"])
+
+                    emit(
+                        "summarisation",
+                        "in_progress",
+                        f"Processing chunk {current_num}/{total_chunks}"
+                        + (" (creating Gemini summary...)" if has_multimodal else " (text only)"),
+                        summarised_count=idx,
+                    )
+
+                    if has_multimodal:
+                        enhanced_content = create_ai_enhanced_summary(
+                            content_data["text"],
+                            content_data["tables"],
+                            content_data["images"],
+                            chat_model=chat_model,
+                            api_key=resolved_key,
+                        )
+                        ai_summary_count += 1
+                        if delay > 0:
+                            time.sleep(delay)
+                    else:
+                        enhanced_content = content_data["text"]
+
+                    processed_chunks.append(
+                        {
+                            "id": str(uuid.uuid4()),
+                            "chunk_index": idx,
+                            "page_number": content_data["page_number"],
+                            "types": content_data["types"],
+                            "enhanced_content": enhanced_content,
+                            "raw_text": content_data["text"],
+                            "tables_html": content_data["tables"],
+                            "images_base64": content_data["images"],
+                            "has_ai_summary": has_multimodal,
+                        }
+                    )
+                    db.update_document_progress(document_id, summarised_count=current_num)
+
+                emit(
+                    "summarisation",
+                    "completed",
+                    f"Processed {total_chunks}/{total_chunks} chunks ({ai_summary_count} AI-enhanced for tables/images)",
+                    summarised_count=total_chunks,
+                )
+            except (ImportError, MemoryError):
+                # Automatic safety net to lightweight Gemini Vision parser on low-RAM hosts
+                processed_chunks = _ingest_lightweight_source(
+                    doc=doc,
+                    settings=settings,
+                    api_key=resolved_key,
+                    emit=emit,
+                    update_summarised=lambda n: db.update_document_progress(document_id, summarised_count=n),
+                )
 
         # Save full multimodal chunks to SQLite
         db.replace_document_chunks(document_id, project["id"], processed_chunks)

@@ -17,6 +17,7 @@ from config import (
     DEFAULT_MAX_CHARS,
     DEFAULT_NEW_AFTER_N_CHARS,
     DEFAULT_TOP_K,
+    default_pdf_parser_mode,
 )
 
 PIPELINE_STEPS = [
@@ -136,6 +137,7 @@ def default_settings() -> dict[str, Any]:
         "chat_model": DEFAULT_CHAT_MODEL,
         "embedding_model": DEFAULT_EMBEDDING_MODEL,
         "request_delay_seconds": 1.5,
+        "pdf_parser_mode": default_pdf_parser_mode(),
     }
 
 

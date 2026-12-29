@@ -48,7 +48,15 @@ def is_cloud_deployment() -> bool:
         return True
     if os.getenv("BYOK_ONLY", "").lower() in ("1", "true", "yes"):
         return True
+    # Streamlit Community Cloud mounts apps under /mount/src/
+    if str(BASE_DIR).startswith("/mount/src/"):
+        return True
     return False
+
+
+def default_pdf_parser_mode() -> str:
+    """Use lightweight Gemini Vision mode on low-RAM cloud hosts by default."""
+    return "gemini_vision" if is_cloud_deployment() else "hi_res"
 
 
 def get_env_google_api_key() -> str | None:

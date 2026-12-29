@@ -25,6 +25,7 @@ from config import (
     DEFAULT_CHAT_MODEL,
     DEFAULT_EMBEDDING_MODEL,
     MAX_UPLOAD_MB,
+    default_pdf_parser_mode,
     get_project_upload_dir,
     mask_api_key,
 )
@@ -1261,6 +1262,21 @@ def render_project_page(project_id: str) -> None:
             )
             chat_model = st.text_input("Gemini chat model", value=s.get("chat_model", DEFAULT_CHAT_MODEL))
             emb_model = st.text_input("Gemini embedding model", value=s.get("embedding_model", DEFAULT_EMBEDDING_MODEL))
+            parser_options = ["gemini_vision", "hi_res"]
+            current_parser = s.get("pdf_parser_mode", default_pdf_parser_mode())
+            if current_parser not in parser_options:
+                current_parser = "gemini_vision"
+            pdf_parser_mode = st.selectbox(
+                "PDF parser mode",
+                options=parser_options,
+                index=parser_options.index(current_parser),
+                format_func=lambda m: (
+                    "Gemini Vision (Lightweight / Cloud)"
+                    if m == "gemini_vision"
+                    else "Unstructured hi_res (Local / High-RAM)"
+                ),
+                help="Gemini Vision uses <100 MB RAM and handles scanned pages/tables via Gemini API. Use hi_res on local/high-RAM servers with unstructured installed.",
+            )
             delay_s = st.number_input(
                 "Delay between AI summary calls (s)",
                 min_value=0.0,
@@ -1282,6 +1298,7 @@ def render_project_page(project_id: str) -> None:
                         "chat_model": chat_model.strip() or DEFAULT_CHAT_MODEL,
                         "embedding_model": emb_model.strip() or DEFAULT_EMBEDDING_MODEL,
                         "request_delay_seconds": float(delay_s),
+                        "pdf_parser_mode": pdf_parser_mode,
                     },
                 )
                 st.success("Settings saved.")

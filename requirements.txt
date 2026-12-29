@@ -1,16 +1,19 @@
-# OpenSlate Multimodal RAG (Streamlit + Unstructured + Google Gemini + ChromaDB)
+# OpenSlate Multimodal RAG — Lightweight Cloud Dependencies (Streamlit Community Cloud)
+# Uses pypdf + pypdfium2 + Gemini Vision (no PyTorch / ~120 MB RAM, fast installs!)
 streamlit>=1.37.0
 python-dotenv>=1.0.1
+requests>=2.31.0
 
-# Document parsing (PDF, DOCX, CSV, HTML)
-unstructured[all-docs]>=0.15.0
-unstructured-inference>=0.7.0
-python-magic-bin>=0.4.14; platform_system == "Windows"
+# Lightweight document parsing (PDF, DOCX, CSV, HTML)
+pypdf>=4.0.0
+pypdfium2>=4.0.0
+Pillow>=10.0.0
+python-docx>=1.1.0
+beautifulsoup4>=4.12.0
+lxml>=5.0.0
 
-# LangChain + Gemini (free tier) + ChromaDB
-langchain>=0.3.0
+# LangChain + Google Gemini + ChromaDB
 langchain-core>=0.3.0
-langchain-community>=0.3.0
 langchain-google-genai>=2.0.0
 langchain-chroma>=0.1.4
 chromadb>=0.5.0
