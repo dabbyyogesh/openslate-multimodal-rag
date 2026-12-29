@@ -4,7 +4,8 @@ streamlit>=1.37.0
 python-dotenv>=1.0.1
 requests>=2.31.0
 
-# Lightweight document parsing (PDF, DOCX, CSV, HTML)
+# Lightweight document parsing (PDF tables + text, DOCX, CSV, HTML)
+pdfplumber>=0.11.0
 pypdf>=4.0.0
 pypdfium2>=4.0.0
 Pillow>=10.0.0

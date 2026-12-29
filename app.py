@@ -1271,11 +1271,11 @@ def render_project_page(project_id: str) -> None:
                 options=parser_options,
                 index=parser_options.index(current_parser),
                 format_func=lambda m: (
-                    "Gemini Vision (Lightweight / Cloud)"
+                    "Hybrid pdfplumber + Gemini Vision (Cloud)"
                     if m == "gemini_vision"
                     else "Unstructured hi_res (Local / High-RAM)"
                 ),
-                help="Gemini Vision uses <100 MB RAM and handles scanned pages/tables via Gemini API. Use hi_res on local/high-RAM servers with unstructured installed.",
+                help="Hybrid mode extracts bordered HTML tables with pdfplumber, uses title-based semantic chunking, and routes scanned/image pages to Gemini Vision (~150 MB RAM). Use hi_res on local/high-RAM servers with unstructured installed.",
             )
             delay_s = st.number_input(
                 "Delay between AI summary calls (s)",

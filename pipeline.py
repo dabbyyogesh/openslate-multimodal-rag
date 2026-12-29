@@ -212,7 +212,7 @@ def _transcribe_page_with_gemini(
         "(using <table>, <thead>, <tbody>, <tr>, <th>, <td>).\n"
         "3. If there are charts, diagrams, stamps, or figures, describe their exact content "
         "and data points thoroughly.\n"
-        "Do not omit rows, columns, or small print."
+        "Do not omit rows, columns, or small print. Return only the extracted content with no preamble."
     )
     message = HumanMessage(
         content=[
@@ -222,6 +222,19 @@ def _transcribe_page_with_gemini(
     )
     response = invoke_with_retry(llm, [message])
     text_out = extract_response_text(response)
+    # Strip any echoed instruction lines if the model repeats the prompt header
+    echo_prefixes = (
+        "transcribe all visible text",
+        "if there are any tables",
+        "if there are charts",
+        "do not omit rows",
+        "analyze page ",
+    )
+    cleaned_lines = [
+        ln for ln in text_out.splitlines()
+        if not ln.strip().lstrip("123.-* ").lower().startswith(echo_prefixes)
+    ]
+    text_out = "\n".join(cleaned_lines).strip()
     tables_html = re.findall(r"<table[\s\S]*?</table>", text_out, flags=re.IGNORECASE)
     return text_out, tables_html
 
@@ -241,6 +254,415 @@ def _page_has_substantial_images(page: Any, min_bytes: int = 15000) -> bool:
     return False
 
 
+_TITLE_PATTERN = re.compile(
+    r"^(?:"
+    r"\d+\.\d*(?:\.\d+)?\s+[A-Z]|"
+    r"(?:TABLE|Table)\s*[-:]?\s*[A-Z0-9]|"
+    r"(?:APPENDIX|Appendix)\s+[IVX]+|"
+    r"(?:I|II|III|IV|V|VI|VII|VIII|IX|X)+\.\s+[A-Z]|"
+    r"NORMS FOR|APPENDICES|Overall Grading|Note\s*:|"
+    r"[A-Z]\.\s+[A-Z][a-zA-Z]+"
+    r")"
+)
+
+
+def _table_rows_to_html_and_text(rows: list[list[Any]]) -> tuple[str, str]:
+    """Convert pdfplumber extracted table rows into clean colspan-aware HTML + plain text."""
+    clean_rows: list[list[str | None]] = []
+    for raw_row in rows:
+        if not raw_row:
+            continue
+        cleaned = [
+            None if cell is None else re.sub(r"\s+", " ", str(cell).strip())
+            for cell in raw_row
+        ]
+        # Skip completely empty rows
+        if not any(c for c in cleaned):
+            continue
+        clean_rows.append(cleaned)
+
+    if not clean_rows:
+        return "", ""
+
+    max_cols = max(len(r) for r in clean_rows)
+    if max_cols < 2 or len(clean_rows) < 2:
+        return "", ""
+
+    html_rows: list[str] = []
+    text_lines: list[str] = []
+
+    for r_idx, row in enumerate(clean_rows):
+        padded: list[str | None] = list(row) + [""] * (max_cols - len(row))
+        tag = "th" if r_idx == 0 else "td"
+        cells_html: list[str] = []
+        cells_text: list[str] = []
+        col = 0
+        while col < max_cols:
+            val = padded[col]
+            text_val = "" if val is None else val
+            span = 1
+            while col + span < max_cols and padded[col + span] is None:
+                span += 1
+            attr = f' colspan="{span}"' if span > 1 else ""
+            cells_html.append(f"<{tag}{attr}>{html.escape(text_val)}</{tag}>")
+            if text_val:
+                cells_text.append(text_val)
+            col += span
+        html_rows.append("<tr>" + "".join(cells_html) + "</tr>")
+        if cells_text:
+            text_lines.append(" | ".join(cells_text))
+
+    thead = f"<thead>{html_rows[0]}</thead>"
+    tbody = f"<tbody>{''.join(html_rows[1:])}</tbody>" if len(html_rows) > 1 else ""
+    return f"<table>{thead}{tbody}</table>", "\n".join(text_lines)
+
+
+def _is_heading_line(line_text: str, is_bold: bool, avg_size: float, body_size: float) -> bool:
+    s = line_text.strip()
+    if not s or len(s) > 160 or len(s) < 3:
+        return False
+    # Ignore running gazette headers / page numbers
+    if re.match(r"^\d{1,4}$", s):
+        return False
+    if "THE GAZETTE OF INDIA" in s.upper() or "PART III" in s.upper():
+        return False
+    if s.endswith((",", ";")):
+        return False
+    if _TITLE_PATTERN.match(s) and (is_bold or len(s) <= 105):
+        return True
+    if avg_size >= body_size + 1.2 and len(s) <= 120:
+        return True
+    if is_bold and len(s) <= 95 and not s.endswith("."):
+        return True
+    return False
+
+
+def _bbox_overlaps(word_bbox: tuple[float, float, float, float], table_bbox: tuple[float, float, float, float], pad: float = 2.0) -> bool:
+    wx0, wtop, wx1, wbottom = word_bbox
+    tx0, ttop, tx1, tbottom = table_bbox
+    cx = (wx0 + wx1) * 0.5
+    cy = (wtop + wbottom) * 0.5
+    return (tx0 - pad) <= cx <= (tx1 + pad) and (ttop - pad) <= cy <= (tbottom + pad)
+
+
+def _extract_pdf_elements_with_pdfplumber(pdf_path: Path) -> tuple[list[dict[str, Any]], int, int]:
+    """Extract ordered Title / Text / Table / Vision elements using pdfplumber + pypdf.
+
+    Lightweight (~20 MB extra RAM, zero PyTorch/Poppler/Tesseract) while preserving
+    real HTML tables and semantic reading order like Unstructured hi_res.
+    """
+    import pdfplumber
+    from pypdf import PdfReader
+
+    reader = PdfReader(str(pdf_path))
+    total_pages = len(reader.pages)
+    elements: list[dict[str, Any]] = []
+    table_count = 0
+    vision_count = 0
+
+    with pdfplumber.open(str(pdf_path)) as pdf:
+        for idx, page in enumerate(pdf.pages):
+            pnum = idx + 1
+            pypdf_page = reader.pages[idx]
+            pypdf_text = (pypdf_page.extract_text() or "").strip()
+            has_big_img = _page_has_substantial_images(pypdf_page)
+
+            # Scanned / image-heavy page -> route to Gemini Vision
+            if len(pypdf_text) < 150 or has_big_img:
+                elements.append(
+                    {
+                        "kind": "vision_page",
+                        "page_number": pnum,
+                        "page_index": idx,
+                        "text": pypdf_text,
+                        "table_html": "",
+                    }
+                )
+                vision_count += 1
+                continue
+
+            # Detect real multi-column tables (filtering out 1-column decorative boxes)
+            found_tables = page.find_tables() or []
+            table_items: list[dict[str, Any]] = []
+            valid_bboxes: list[tuple[float, float, float, float]] = []
+            for t in found_tables:
+                try:
+                    raw_rows = t.extract()
+                except Exception:
+                    continue
+                t_html, t_text = _table_rows_to_html_and_text(raw_rows or [])
+                if not t_html:
+                    continue
+                valid_bboxes.append(t.bbox)
+                table_items.append(
+                    {
+                        "top": t.bbox[1],
+                        "kind": "table",
+                        "page_number": pnum,
+                        "text": t_text,
+                        "table_html": t_html,
+                    }
+                )
+                table_count += 1
+
+            # Extract non-table words with font style info for title detection
+            words = page.extract_words(
+                use_text_flow=False,
+                keep_blank_chars=False,
+                extra_attrs=["fontname", "size"],
+            ) or []
+            outside_words = [
+                w
+                for w in words
+                if not any(
+                    _bbox_overlaps((w["x0"], w["top"], w["x1"], w["bottom"]), tb)
+                    for tb in valid_bboxes
+                )
+            ]
+
+            # Estimate body font size on this page
+            sizes = [float(w.get("size", 10.0)) for w in outside_words if w.get("text", "").strip()]
+            body_size = sorted(sizes)[len(sizes) // 2] if sizes else 10.0
+
+            # Group words into visual lines by vertical coordinate (top)
+            lines: list[dict[str, Any]] = []
+            outside_words.sort(key=lambda w: (round(w["top"], 1), w["x0"]))
+            for w in outside_words:
+                wtop = float(w["top"])
+                if not lines or abs(wtop - lines[-1]["top"]) > 4.0:
+                    lines.append({"top": wtop, "words": [w]})
+                else:
+                    lines[-1]["words"].append(w)
+
+            # Build reading-order text/title elements interleaved with table elements
+            text_items: list[dict[str, Any]] = []
+            for line in lines:
+                line_words = sorted(line["words"], key=lambda w: w["x0"])
+                ltxt = " ".join(w["text"] for w in line_words).strip()
+                if not ltxt:
+                    continue
+                # Skip top/bottom gazette running chrome lines (English + KrutiDev Hindi header)
+                l_upper = ltxt.upper()
+                if line["top"] < 72 and (
+                    "GAZETTE OF INDIA" in l_upper
+                    or "PART III" in l_upper
+                    or re.match(r"^\d{1,3}$", ltxt)
+                    or "VKJ.K" in l_upper
+                    or "HKKX" in l_upper
+                    or "HKKJR" in l_upper
+                    or "VLK/KJ.K" in l_upper
+                    or "[भाग" in ltxt
+                ):
+                    continue
+                bold_chars = sum(
+                    len(w["text"])
+                    for w in line_words
+                    if "bold" in str(w.get("fontname", "")).lower()
+                    or "black" in str(w.get("fontname", "")).lower()
+                    or "heavy" in str(w.get("fontname", "")).lower()
+                )
+                total_chars = sum(len(w["text"]) for w in line_words) or 1
+                is_bold = (bold_chars / total_chars) >= 0.6
+                avg_size = sum(float(w.get("size", body_size)) for w in line_words) / len(line_words)
+                kind = "title" if _is_heading_line(ltxt, is_bold, avg_size, body_size) else "text"
+                text_items.append({"top": line["top"], "kind": kind, "page_number": pnum, "text": ltxt})
+
+            # Merge consecutive non-title text lines into paragraphs (until vertical gap or title)
+            page_stream = sorted(text_items + table_items, key=lambda it: it["top"])
+            para_buf: list[str] = []
+            para_top: float | None = None
+            last_top: float | None = None
+
+            def flush_para() -> None:
+                nonlocal para_buf, para_top, last_top
+                if para_buf:
+                    elements.append(
+                        {
+                            "kind": "text",
+                            "page_number": pnum,
+                            "text": " ".join(para_buf).strip(),
+                            "table_html": "",
+                        }
+                    )
+                    para_buf = []
+                    para_top = None
+                    last_top = None
+
+            for it in page_stream:
+                if it["kind"] == "table":
+                    flush_para()
+                    elements.append(
+                        {
+                            "kind": "table",
+                            "page_number": pnum,
+                            "text": it["text"],
+                            "table_html": it["table_html"],
+                        }
+                    )
+                elif it["kind"] == "title":
+                    flush_para()
+                    elements.append(
+                        {
+                            "kind": "title",
+                            "page_number": pnum,
+                            "text": it["text"],
+                            "table_html": "",
+                        }
+                    )
+                else:
+                    if last_top is not None and (it["top"] - last_top) > 16.0:
+                        flush_para()
+                    if para_top is None:
+                        para_top = it["top"]
+                    para_buf.append(it["text"])
+                    last_top = it["top"]
+            flush_para()
+
+    return elements, table_count, vision_count
+
+
+def _chunk_elements_by_title(
+    elements: list[dict[str, Any]],
+    max_characters: int = DEFAULT_MAX_CHARS,
+    new_after_n_chars: int = DEFAULT_NEW_AFTER_N_CHARS,
+    combine_text_under_n_chars: int = DEFAULT_COMBINE_UNDER_N_CHARS,
+) -> list[dict[str, Any]]:
+    """Pure-Python equivalent of Unstructured's chunk_by_title().
+
+    - Keeps headings paired with the paragraphs and tables underneath them.
+    - Never slices an HTML table in half.
+    - Preserves page numbers, table HTML lists, and dedicated vision-page chunks.
+    """
+    chunks: list[dict[str, Any]] = []
+    cur_texts: list[str] = []
+    cur_tables: list[str] = []
+    cur_page: int | None = None
+    cur_len = 0
+
+    def flush() -> None:
+        nonlocal cur_texts, cur_tables, cur_page, cur_len
+        if not cur_texts and not cur_tables:
+            return
+        types = ["text"]
+        if cur_tables:
+            types.append("table")
+        chunks.append(
+            {
+                "page_number": cur_page,
+                "text": "\n\n".join(t for t in cur_texts if t).strip(),
+                "tables": list(cur_tables),
+                "images": [],
+                "needs_vision": False,
+                "types": types,
+            }
+        )
+        cur_texts = []
+        cur_tables = []
+        cur_page = None
+        cur_len = 0
+
+    for el in elements:
+        kind = el["kind"]
+        etxt = (el.get("text") or "").strip()
+        ehtml = el.get("table_html") or ""
+        epage = el.get("page_number")
+
+        # Vision/scanned page stays as its own clean multimodal chunk
+        if kind == "vision_page":
+            flush()
+            chunks.append(
+                {
+                    "page_number": epage,
+                    "page_index": el["page_index"],
+                    "text": etxt,
+                    "tables": [],
+                    "images": [],
+                    "needs_vision": True,
+                    "types": ["text", "image"],
+                }
+            )
+            continue
+
+        if not etxt and not ehtml:
+            continue
+
+        el_len = len(etxt)
+
+        # Title starts a new section chunk (once current chunk exceeds combine threshold)
+        if kind == "title":
+            if cur_len >= combine_text_under_n_chars or cur_tables:
+                flush()
+            if cur_page is None:
+                cur_page = epage
+            cur_texts.append(etxt)
+            cur_len += el_len + 2
+            continue
+
+        # Table element: keep whole (never split mid-table) and prefer pairing with its own page's title
+        if kind == "table":
+            # Flush if buffer already has a table, came from a previous page, or would get too big
+            if cur_tables or (cur_page is not None and cur_page != epage) or (cur_len > 600 and cur_len + el_len > max_characters):
+                flush()
+            if cur_page is None:
+                cur_page = epage
+            if etxt:
+                cur_texts.append(etxt)
+            if ehtml:
+                cur_tables.append(ehtml)
+            cur_len += el_len + 2
+            # If this table is very large, flush right after so it stands cleanly on its own
+            if cur_len >= new_after_n_chars:
+                flush()
+            continue
+
+        # Regular text element
+        if el_len > max_characters:
+            flush()
+            for piece in _split_text_to_chunks(etxt, max_chars=max_characters):
+                chunks.append(
+                    {
+                        "page_number": epage,
+                        "text": piece,
+                        "tables": [],
+                        "images": [],
+                        "needs_vision": False,
+                        "types": ["text"],
+                    }
+                )
+            continue
+
+        # Soft break after new_after_n_chars or hard break at max_characters
+        if cur_len > 0 and (
+            cur_len + el_len > max_characters
+            or (cur_len >= new_after_n_chars and el_len >= 120)
+        ):
+            flush()
+
+        if cur_page is None:
+            cur_page = epage
+        cur_texts.append(etxt)
+        cur_len += el_len + 2
+
+    flush()
+
+    # Combine tiny trailing text-only chunks with previous text chunk when safe
+    merged: list[dict[str, Any]] = []
+    for ch in chunks:
+        if (
+            merged
+            and not ch["needs_vision"]
+            and not merged[-1]["needs_vision"]
+            and not ch["tables"]
+            and not merged[-1]["tables"]
+            and len(ch["text"]) < combine_text_under_n_chars
+            and len(merged[-1]["text"]) + len(ch["text"]) + 2 <= max_characters
+        ):
+            merged[-1]["text"] = f"{merged[-1]['text']}\n\n{ch['text']}".strip()
+        else:
+            merged.append(ch)
+    return merged
+
+
 def _ingest_lightweight_source(
     doc: dict[str, Any],
     settings: dict[str, Any],
@@ -248,10 +670,12 @@ def _ingest_lightweight_source(
     emit: Callable[..., None],
     update_summarised: Callable[[int], None],
 ) -> list[dict[str, Any]]:
-    """Ultra-low-RAM ingestion path for PDF (Gemini Vision), DOCX, CSV, and URL."""
+    """Low-RAM ingestion path with TRUE table extraction (pdfplumber), title chunking, & Gemini Vision."""
     stype = doc["source_type"].lower()
     src = doc["source_location"]
     max_chars = int(settings.get("max_characters", DEFAULT_MAX_CHARS))
+    new_after_chars = int(settings.get("new_after_n_chars", DEFAULT_NEW_AFTER_N_CHARS))
+    combine_under_chars = int(settings.get("combine_text_under_n_chars", DEFAULT_COMBINE_UNDER_N_CHARS))
     chat_model = settings.get("chat_model", DEFAULT_CHAT_MODEL)
     delay = float(settings.get("request_delay_seconds", 1.5))
 
@@ -259,78 +683,48 @@ def _ingest_lightweight_source(
     element_count = 0
 
     if stype == "pdf":
-        from pypdf import PdfReader
-
         file_path = Path(src)
         if not file_path.exists():
             raise FileNotFoundError(f"PDF not found at: {file_path}")
-        reader = PdfReader(str(file_path))
-        total_pages = len(reader.pages)
-        element_count = total_pages
-        vision_pages = 0
 
-        # Step 1: Partition text per page + flag pages needing Gemini Vision
-        page_drafts: list[dict[str, Any]] = []
-        for idx, page in enumerate(reader.pages):
-            pnum = idx + 1
-            text = (page.extract_text() or "").strip()
-            needs_vision = len(text) < 150 or _page_has_substantial_images(page)
-            page_drafts.append(
-                {
-                    "page_number": pnum,
-                    "page_index": idx,
-                    "text": text,
-                    "needs_vision": needs_vision,
-                }
-            )
-
-        vision_total = sum(1 for p in page_drafts if p["needs_vision"])
+        # Step 1: Partition into atomic Title / Text / Table / Vision elements via pdfplumber
+        elements, table_count, vision_total = _extract_pdf_elements_with_pdfplumber(file_path)
+        element_count = len(elements)
         emit(
             "partitioning",
             "completed",
-            f"Read {total_pages} PDF pages with lightweight pypdf "
-            f"({vision_total} scanned/visual page{'s' if vision_total != 1 else ''} queued for Gemini Vision)",
-            element_count=total_pages,
+            f"Extracted {element_count} elements with pdfplumber "
+            f"({table_count} table{'s' if table_count != 1 else ''}, "
+            f"{vision_total} scanned/visual page{'s' if vision_total != 1 else ''} for Gemini Vision)",
+            element_count=element_count,
         )
 
-        # Step 2: Chunk text pages cleanly (while reserving 1 chunk per vision page)
-        for p in page_drafts:
-            if p["needs_vision"]:
-                raw_items.append(
-                    {
-                        "page_number": p["page_number"],
-                        "page_index": p["page_index"],
-                        "text": p["text"],
-                        "tables": [],
-                        "images": [],
-                        "needs_vision": True,
-                        "types": ["text", "image"],
-                    }
-                )
-            else:
-                for piece in _split_text_to_chunks(p["text"], max_chars=max_chars):
-                    raw_items.append(
-                        {
-                            "page_number": p["page_number"],
-                            "text": piece,
-                            "tables": [],
-                            "images": [],
-                            "needs_vision": False,
-                            "types": ["text"],
-                        }
-                    )
+        # Step 2: Semantic title-based chunking (matching Unstructured chunk_by_title rules)
+        raw_items = _chunk_elements_by_title(
+            elements,
+            max_characters=max_chars,
+            new_after_n_chars=new_after_chars,
+            combine_text_under_n_chars=combine_under_chars,
+        )
+        if not raw_items:
+            raise ValueError("No readable content was extracted from this PDF.")
 
+        table_chunks_count = sum(1 for c in raw_items if c["tables"])
         emit(
             "chunking",
             "completed",
-            f"Created {len(raw_items)} chunks (max {max_chars} chars, low-RAM mode)",
+            f"Created {len(raw_items)} title-based chunks "
+            f"({table_chunks_count} with HTML tables, max {max_chars} chars)",
             chunk_count=len(raw_items),
             summarised_count=0,
         )
 
-        # Step 3: Run Gemini Vision on scanned / image pages only
+        # Step 3: Gemini Vision OCR on scanned/image pages + AI summaries on ALL table chunks
         processed: list[dict[str, Any]] = []
         total_chunks = len(raw_items)
+        vision_pages = 0
+        ai_table_count = 0
+
         for idx, item in enumerate(raw_items):
             cur = idx + 1
             if item["needs_vision"]:
@@ -345,12 +739,9 @@ def _ingest_lightweight_source(
                     vision_text, tables_html = _transcribe_page_with_gemini(
                         img_b64, item["page_number"], chat_model=chat_model, api_key=api_key
                     )
-                    item["images"] = [img_b64]
-                    item["tables"] = tables_html
                     item_types = ["text", "image"]
                     if tables_html:
                         item_types.append("table")
-                    item["types"] = item_types
                     combined_raw = (
                         f"{item['text']}\n\n{vision_text}".strip() if item["text"] else vision_text
                     )
@@ -385,11 +776,37 @@ def _ingest_lightweight_source(
                             "has_ai_summary": False,
                         }
                     )
+            elif item["tables"]:
+                emit(
+                    "summarisation",
+                    "in_progress",
+                    f"Processing chunk {cur}/{total_chunks} (AI summary for Table on Page {item['page_number']}...)",
+                    summarised_count=idx,
+                )
+                enhanced = create_ai_enhanced_summary(
+                    item["text"], item["tables"], [], chat_model=chat_model, api_key=api_key
+                )
+                ai_table_count += 1
+                if delay > 0:
+                    time.sleep(delay)
+                processed.append(
+                    {
+                        "id": str(uuid.uuid4()),
+                        "chunk_index": idx,
+                        "page_number": item["page_number"],
+                        "types": item["types"],
+                        "enhanced_content": enhanced,
+                        "raw_text": item["text"],
+                        "tables_html": item["tables"],
+                        "images_base64": [],
+                        "has_ai_summary": True,
+                    }
+                )
             else:
                 emit(
                     "summarisation",
                     "in_progress",
-                    f"Processing chunk {cur}/{total_chunks} (text page)",
+                    f"Processing chunk {cur}/{total_chunks} (text chunk)",
                     summarised_count=idx,
                 )
                 processed.append(
@@ -410,7 +827,8 @@ def _ingest_lightweight_source(
         emit(
             "summarisation",
             "completed",
-            f"Processed {total_chunks}/{total_chunks} chunks ({vision_pages} pages analyzed with Gemini Vision)",
+            f"Processed {total_chunks}/{total_chunks} chunks "
+            f"({ai_table_count} table summaries, {vision_pages} Gemini Vision pages)",
             summarised_count=total_chunks,
         )
         return processed
