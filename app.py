@@ -13,12 +13,12 @@ import inspect
 import os
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import streamlit as st
+from streamlit_cookies_controller import CookieController, RemoveEmptyElementContainer
 
 import db
 import pipeline
@@ -42,6 +42,14 @@ st.set_page_config(
 # Initialize database & inject custom dark theme
 db.init_db()
 st.markdown(OPENSLATE_CSS, unsafe_allow_html=True)
+RemoveEmptyElementContainer()
+
+# Browser cookie names (uniquely prefixed to avoid collisions on shared domains)
+COOKIE_CTRL_KEY = "openslate_cookie_ctrl"
+COOKIE_API_KEY = "openslate_mmrag_api_key"
+COOKIE_OWNER_ID = "openslate_mmrag_owner_id"
+API_KEY_COOKIE_DAYS = 30
+OWNER_ID_COOKIE_DAYS = 90
 
 
 # -------------------- Dialog Compatibility Helper --------------------
@@ -96,10 +104,62 @@ def _init_state() -> None:
         "user_google_api_key": "",
         "api_key_feedback": None,
         "owner_id": str(uuid.uuid4()),
+        "_pending_cookie_ops": [],
+        "_cookie_hydrated_owner": False,
+        "_cookie_hydrated_key": False,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _queue_cookie_set(name: str, value: str, days: int) -> None:
+    st.session_state["_pending_cookie_ops"].append(("set", name, value, days))
+
+
+def _queue_cookie_remove(name: str) -> None:
+    st.session_state["_pending_cookie_ops"].append(("remove", name, "", 0))
+
+
+def _sync_browser_cookies() -> None:
+    """Restore API key & owner_id from browser cookies and flush pending updates.
+
+    Queued set/remove operations run at the start of a normal render pass (not
+    immediately before st.rerun()) so the component iframe always commits them
+    in the browser.
+    """
+    ctrl = CookieController(key=COOKIE_CTRL_KEY)
+    cookies = ctrl.getAll() or {}
+
+    # Hydrate persistent workspace owner_id once browser cookies arrive
+    cookie_owner = str(cookies.get(COOKIE_OWNER_ID) or "").strip()
+    if cookie_owner and not st.session_state["_cookie_hydrated_owner"]:
+        st.session_state["owner_id"] = cookie_owner
+        st.session_state["_cookie_hydrated_owner"] = True
+
+    # Hydrate saved Gemini API key once browser cookies arrive
+    cookie_key = str(cookies.get(COOKIE_API_KEY) or "").strip()
+    if cookie_key and not st.session_state["_cookie_hydrated_key"]:
+        if not st.session_state.get("user_google_api_key"):
+            st.session_state["user_google_api_key"] = cookie_key
+        st.session_state["_cookie_hydrated_key"] = True
+
+    # Flush queued cookie mutations without an immediate st.rerun()
+    pending = st.session_state.get("_pending_cookie_ops") or []
+    if pending:
+        st.session_state["_pending_cookie_ops"] = []
+        for op, name, value, days in pending:
+            if op == "set":
+                ctrl.set(
+                    name,
+                    value,
+                    path="/",
+                    expires=datetime.now() + timedelta(days=days),
+                    max_age=days * 86400,
+                    same_site="lax",
+                )
+            elif op == "remove" and name in (ctrl.getAll() or {}):
+                ctrl.remove(name, path="/", same_site="lax")
 
 
 def _active_api_key() -> str:
@@ -123,6 +183,11 @@ def _save_and_verify_api_key(raw_key: str) -> None:
         ok, msg = pipeline.validate_gemini_api_key(cleaned)
     if ok:
         st.session_state.user_google_api_key = cleaned
+        st.session_state["_cookie_hydrated_key"] = True
+        st.session_state["_cookie_hydrated_owner"] = True
+        _queue_cookie_set(COOKIE_API_KEY, cleaned, days=API_KEY_COOKIE_DAYS)
+        # Ensure owner_id is persisted even for brand-new browsers with empty cookies
+        _queue_cookie_set(COOKIE_OWNER_ID, _active_owner_id(), days=OWNER_ID_COOKIE_DAYS)
         st.session_state.api_key_feedback = ("success", msg)
     else:
         st.session_state.api_key_feedback = ("error", msg)
@@ -130,7 +195,9 @@ def _save_and_verify_api_key(raw_key: str) -> None:
 
 def _clear_api_key() -> None:
     st.session_state.user_google_api_key = ""
-    st.session_state.api_key_feedback = ("info", "API key removed from this browser session.")
+    st.session_state["_cookie_hydrated_key"] = True
+    _queue_cookie_remove(COOKIE_API_KEY)
+    st.session_state.api_key_feedback = ("info", "API key removed from this browser. Your projects stay linked to this browser.")
 
 
 def _get_owned_project(project_id: str) -> dict[str, Any] | None:
@@ -143,6 +210,7 @@ def _get_owned_project(project_id: str) -> dict[str, Any] | None:
 
 
 _init_state()
+_sync_browser_cookies()
 
 
 def go_projects() -> None:
@@ -206,7 +274,6 @@ def _source_icon(source_type: str) -> str:
         "pdf": "📄",
         "docx": "📝",
         "csv": "📊",
-        "url": "🌐",
     }.get(source_type.lower(), "📎")
 
 
@@ -235,14 +302,6 @@ def _type_badges_html(types: list[str]) -> str:
             cls = "os-badge-queued"
         parts.append(f'<span class="os-badge {cls}">{html.escape(tl)}</span>')
     return " ".join(parts)
-
-
-def _is_valid_url(url: str) -> bool:
-    try:
-        parsed = urlparse(url.strip())
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
-    except Exception:
-        return False
 
 
 def _sanitize_filename(name: str) -> str:
@@ -299,6 +358,7 @@ def _create_project_form_body() -> None:
                 st.warning("Please fill in the project name field.")
             else:
                 proj = db.create_project(name=name, description=desc, owner_id=_active_owner_id())
+                _queue_cookie_set(COOKIE_OWNER_ID, _active_owner_id(), days=OWNER_ID_COOKIE_DAYS)
                 st.session_state.trigger_create_project = False
                 go_project(proj["id"])
                 st.rerun()
@@ -815,7 +875,7 @@ def render_sidebar() -> None:
                 f'<span class="os-badge os-badge-ready">● Key active ({html.escape(mask_api_key(active_key))})</span>',
                 unsafe_allow_html=True,
             )
-            st.caption("Private to this browser session only.")
+            st.caption("Saved in your browser cookie (not on server).")
             with st.expander("Change / remove key", expanded=False):
                 new_key = st.text_input(
                     "New Gemini API key",
@@ -850,7 +910,7 @@ def render_sidebar() -> None:
                 st.rerun()
             st.caption(
                 "Free key: [Google AI Studio](https://aistudio.google.com/apikey) • "
-                "Never saved on the server."
+                "Saved only in your browser cookie, never on the server."
             )
 
         fb = st.session_state.get("api_key_feedback")
@@ -902,7 +962,7 @@ def render_api_key_gate() -> None:
             <div class="os-empty-title" style="font-size:1.35rem;">Connect your Google Gemini API Key</div>
             <div class="os-empty-text" style="max-width:460px;margin-top:0.5rem;">
                 OpenSlate uses <strong>Bring Your Own Key (BYOK)</strong> so everyone on this public app uses their own quota and gets an isolated private workspace.
-                Your key stays strictly in your current browser session and is <strong>never saved on the server</strong>.
+                Your key is saved only in your <strong>browser cookie</strong> (so you stay signed in across refreshes) and is <strong>never stored on the server</strong>.
             </div>
         </div>
         """,
@@ -1083,24 +1143,6 @@ def _handle_file_upload(project_id: str, uploaded_file: Any) -> None:
     st.rerun()
 
 
-def _handle_url_add(project_id: str, url: str) -> None:
-    url = url.strip()
-    if not _is_valid_url(url):
-        st.error("Please enter a valid http:// or https:// website URL.")
-        return
-    parsed = urlparse(url)
-    display_name = f"{parsed.netloc}{parsed.path}"[:65] or url[:65]
-    doc = db.create_document(
-        project_id=project_id,
-        name=display_name,
-        source_type="url",
-        source_location=url,
-        file_size=0,
-    )
-    open_pipeline_modal(doc["id"], tab="Summarisation", auto_run=True)
-    st.rerun()
-
-
 def render_project_page(project_id: str) -> None:
     project = _get_owned_project(project_id)
     if not project:
@@ -1191,16 +1233,6 @@ def render_project_page(project_id: str) -> None:
                 if st.button("⬆ Upload & Process", type="primary", use_container_width=True, key=f"btn_proc_file_{project_id}"):
                     _handle_file_upload(project_id, uploaded)
 
-            st.markdown('<div class="os-or-divider">OR</div>', unsafe_allow_html=True)
-            url_input = st.text_input(
-                "Paste website URL",
-                placeholder="Paste website URL (https://...)",
-                label_visibility="collapsed",
-                key=f"url_input_{project_id}",
-            )
-            if st.button("＋ Add website URL", use_container_width=True, key=f"btn_add_url_{project_id}"):
-                _handle_url_add(project_id, url_input)
-
             documents = db.list_documents(project_id)
             st.markdown(
                 f'<div class="os-section-label" style="margin-top:1.1rem;">Sources <span class="os-count-pill">{len(documents)}</span></div>',
@@ -1248,14 +1280,13 @@ def render_project_page(project_id: str) -> None:
                                 embedding_model=project["settings"].get("embedding_model", DEFAULT_EMBEDDING_MODEL),
                                 api_key=_active_api_key(),
                             )
-                            # Delete local file if applicable
-                            if doc["source_type"] != "url":
-                                try:
-                                    p = Path(doc["source_location"])
-                                    if p.exists():
-                                        p.unlink()
-                                except Exception:
-                                    pass
+                            # Delete local uploaded file
+                            try:
+                                p = Path(doc["source_location"])
+                                if p.exists():
+                                    p.unlink()
+                            except Exception:
+                                pass
                             db.delete_document(doc["id"])
                             st.rerun()
 

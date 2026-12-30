@@ -6,7 +6,7 @@
 [![Google Gemini](https://img.shields.io/badge/AI-Google%20Gemini-4285F4?logo=google&logoColor=white)](https://aistudio.google.com/)
 [![ChromaDB](https://img.shields.io/badge/Vector%20DB-ChromaDB-orange)](https://www.trychroma.com/)
 
-A dark-mode, responsive **Multimodal Retrieval-Augmented Generation (RAG)** web app built with **Streamlit**, **Google Gemini**, **LangChain**, **`pdfplumber`**, and **ChromaDB**. Upload **PDFs (including bordered digital tables & scanned pages)**, **DOCX**, **CSV**, or **Website URLs**, inspect every extracted chunk, HTML table, image, and AI summary, and chat with inline source citations.
+A dark-mode, responsive **Multimodal Retrieval-Augmented Generation (RAG)** web app built with **Streamlit**, **Google Gemini**, **LangChain**, **`pdfplumber`**, and **ChromaDB**. Upload **PDFs (including bordered digital tables & scanned pages)**, **DOCX**, or **CSV** files, inspect every extracted chunk, HTML table, image, and AI summary, and chat with inline source citations.
 
 🚀 **Live App:** **https://openslate-multimodal-rag.streamlit.app/**
 
@@ -18,7 +18,7 @@ A dark-mode, responsive **Multimodal Retrieval-Augmented Generation (RAG)** web 
 
 ```mermaid
 flowchart LR
-    A["PDF · DOCX · CSV · URL<br/>(app.py | max 50 MB)"] --> B["Hybrid Parser<br/>pdfplumber + pypdf + pypdfium2"]
+    A["PDF · DOCX · CSV<br/>(app.py | max 50 MB)"] --> B["Hybrid Parser<br/>pdfplumber + pypdf + pypdfium2"]
     B --> C["Step 1: Element Extraction<br/>Title/Text · colspan HTML Tables · Vision Pages"]
     C --> D["Step 2: Title-Based Chunking<br/>max=3000 · new=2400 · combine=500"]
     D --> E1["Text Chunks<br/>(pass-through)"]
@@ -52,15 +52,14 @@ flowchart LR
 
 - **Bring Your Own Key (BYOK) & Session Privacy**
   - Every visitor connects their own **Google Gemini API key** directly in the main menu (left sidebar) or mobile-friendly welcome screen.
-  - Keys are verified live (`validate_gemini_api_key()`), stored **strictly in the current browser session** (`st.session_state`), and never written to disk or shared across visitors.
-  - Each browser session gets an **isolated workspace** (`owner_id` scoping in SQLite), so users cannot see each other's projects, documents, or chats.
+  - Keys are verified live (`validate_gemini_api_key()`), persisted only in **your browser cookie** (`openslate_mmrag_api_key`, never written to server disk or shared across visitors), and can be cleared anytime from the sidebar.
+  - Each browser gets a persistent **isolated workspace** (`openslate_mmrag_owner_id` cookie + `owner_id` scoping in SQLite), so your projects stay intact across page refreshes and visitors cannot see each other's projects, documents, or chats.
 - **Projects Dashboard**
   - Create, search, open, and safely delete projects (with a confirmation modal) in responsive **Grid** or **List** layouts.
 - **Multi-Source Knowledge Base**
   - **PDF** (up to 50 MB) — universal, document-agnostic parsing: bordered digital tables (`pdfplumber` → `colspan` HTML), borderless academic (`booktabs`) horizontal-rule tables, automatic 2-column reading order, repeating header/footer & logo/watermark auto-skipping, semantic headings, and scanned/unique-image pages (Gemini Vision OCR).
   - **DOCX** — extracts paragraphs and structured HTML tables (`python-docx`).
   - **CSV** — splits rows into structured HTML table batches (40 rows/chunk).
-  - **Website URLs** — fetches and parses clean webpage text and tables via `requests` + `BeautifulSoup`.
 - **Dual PDF Parsing Modes** *(configurable per project in **Settings → PDF parser mode**)*
   - **Hybrid `pdfplumber` + Gemini Vision (Cloud — default on Streamlit Cloud):** ~150 MB RAM, zero PyTorch, zero system binaries. Combines bordered & `booktabs` table detection with 2D validation, repeating header/footer & watermark MD5 filtering, 2-column gutter detection, pure-Python title-based chunking, and Gemini Vision for scanned/visual pages.
   - **Unstructured `hi_res` (Local / High-RAM):** Uses `unstructured[all-docs]` + `unstructured-inference` with Poppler & Tesseract OCR. Automatically falls back to Hybrid mode if unavailable or out of memory.
@@ -85,7 +84,7 @@ flowchart LR
 | Embeddings | Google Gemini Embeddings (`gemini-embedding-001`, 3072-dim) |
 | Vector Store | ChromaDB (per-project cosine HNSW collection, local persistence) |
 | Metadata & Chunk DB | SQLite (`data/openslate.db`) with `owner_id` isolation & cascade deletes |
-| Cloud Hybrid Parsing (v3 Default) | `pdfplumber` (60 KB wheel), `pypdf`, `pypdfium2`, `Pillow`, `python-docx`, `BeautifulSoup`, `requests`, Gemini Vision |
+| Cloud Hybrid Parsing (v3 Default) | `pdfplumber` (60 KB wheel), `pypdf`, `pypdfium2`, `Pillow`, `python-docx`, Gemini Vision |
 | Local `hi_res` Parsing (Optional) | `unstructured[all-docs]`, `unstructured-inference`, Poppler, Tesseract OCR |
 
 ---

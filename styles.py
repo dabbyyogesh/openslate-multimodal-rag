@@ -368,25 +368,6 @@ OPENSLATE_CSS = """
         font-weight: 600;
     }
 
-    /* Subtle divider */
-    .os-or-divider {
-        display: flex;
-        align-items: center;
-        text-align: center;
-        color: #6b7280;
-        font-size: 0.75rem;
-        font-weight: 600;
-        margin: 0.85rem 0;
-    }
-    .os-or-divider::before,
-    .os-or-divider::after {
-        content: "";
-        flex: 1;
-        border-bottom: 1px solid #262a35;
-    }
-    .os-or-divider::before { margin-right: 0.6rem; }
-    .os-or-divider::after { margin-left: 0.6rem; }
-
     /* Pill count badge */
     .os-count-pill {
         display: inline-block;

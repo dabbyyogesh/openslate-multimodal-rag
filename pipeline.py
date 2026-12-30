@@ -1,6 +1,6 @@
 """Multimodal RAG ingestion & retrieval pipeline for OpenSlate.
 
-Supports two PDF parsing modes (plus DOCX, CSV, and website URLs):
+Supports two PDF parsing modes (plus DOCX and CSV):
 1. Hybrid cloud mode (default on low-RAM hosts):
    - pdfplumber for digital text, reading order, and tables
    - Gemini Vision only for scanned pages or pages with unique images/diagrams
@@ -45,7 +45,6 @@ ProgressCallback = Callable[[str, dict[str, Any]], None]
 RETRY_TOKENS = ("429", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED")
 MIN_IMAGE_BYTES = 15_000
 CSV_ROWS_PER_CHUNK = 40
-MAX_URL_TABLES = 10
 EMBED_BATCH_SIZE = 40
 EMBED_BATCH_PAUSE_S = 28.0
 EMBED_QUOTA_WAIT_S = 65.0
@@ -141,7 +140,7 @@ def invoke_with_retry(llm: Any, messages: list[Any], max_retries: int = 4, base_
 
 
 # ==============================================================================
-# 2. Shared Text, Table, URL & Image Helpers
+# 2. Shared Text, Table & Image Helpers
 # ==============================================================================
 
 def _split_text(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[str]:
@@ -232,15 +231,6 @@ def _rows_to_html_table(rows: list[list[Any]], validate_2d: bool = True) -> tupl
     thead = f"<thead>{html_rows[0]}</thead>"
     tbody = f"<tbody>{''.join(html_rows[1:])}</tbody>" if len(html_rows) > 1 else ""
     return f"<table>{thead}{tbody}</table>", "\n".join(text_lines)
-
-
-def _fetch_url_html(url: str, timeout: int = 20) -> str:
-    import requests
-
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; OpenSlateRAG/1.0)"}
-    resp = requests.get(url, headers=headers, timeout=timeout)
-    resp.raise_for_status()
-    return resp.text
 
 
 def _render_pdf_page_jpeg_b64(pdf_path: Path, page_index: int, max_width: int = 1280) -> str:
@@ -634,7 +624,7 @@ def _chunk_by_title(
 
 
 # ==============================================================================
-# 4. Lightweight Non-PDF Parsers (DOCX, CSV, URL)
+# 4. Lightweight Non-PDF Parsers (DOCX, CSV)
 # ==============================================================================
 
 def _extract_non_pdf_items(stype: str, src: str, max_chars: int) -> tuple[list[dict[str, Any]], str]:
@@ -665,22 +655,6 @@ def _extract_non_pdf_items(stype: str, src: str, max_chars: int) -> tuple[list[d
             t_html, t_text = _rows_to_html_table(batch, validate_2d=False)
             items.append({"page_number": 1, "text": t_text, "tables": [t_html] if t_html else [], "needs_vision": False, "types": ["text", "table"]})
         return items, f"Parsed {len(data)} CSV rows into {len(items)} table chunk(s)"
-
-    if stype == "url":
-        from bs4 import BeautifulSoup
-
-        soup = BeautifulSoup(_fetch_url_html(src), "html.parser")
-        for tag in soup(["script", "style", "noscript", "svg", "nav", "footer"]):
-            tag.decompose()
-        tables = [str(t) for t in soup.find_all("table")[:MAX_URL_TABLES]]
-        text = soup.get_text(separator="\n", strip=True)
-        if not text:
-            raise ValueError("No readable text found at this URL.")
-        for piece in _split_text(text, max_chars):
-            items.append({"page_number": 1, "text": piece, "tables": [], "needs_vision": False, "types": ["text"]})
-        for t_html in tables:
-            items.append({"page_number": 1, "text": re.sub("<[^>]+>", " ", t_html)[:max_chars], "tables": [t_html], "needs_vision": False, "types": ["text", "table"]})
-        return items, f"Extracted {len(text.splitlines())} lines & {len(tables)} tables from webpage"
 
     raise ValueError(f"Unsupported source type: {stype}")
 
@@ -718,10 +692,6 @@ def _run_unstructured_parse(stype: str, src: str, settings: dict[str, Any]) -> t
         from unstructured.partition.csv import partition_csv
 
         elements = partition_csv(filename=src)
-    elif stype == "url":
-        from unstructured.partition.html import partition_html
-
-        elements = partition_html(text=_fetch_url_html(src), skip_headers_and_footers=True)
     else:
         raise ValueError(f"Unsupported source type: {stype}")
 
@@ -1083,7 +1053,7 @@ def answer_question(
         raise ValueError("Project not found.")
 
     if not any(d["status"] == "ready" for d in db.list_documents(project_id)):
-        return "No processed documents are available in this project yet. Upload a file or add a URL first.", []
+        return "No processed documents are available in this project yet. Upload a PDF, DOCX, or CSV file first.", []
 
     settings = project["settings"]
     store = get_vector_store(project_id, embedding_model=settings.get("embedding_model", DEFAULT_EMBEDDING_MODEL), api_key=resolved_key)
