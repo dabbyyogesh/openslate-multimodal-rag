@@ -57,12 +57,12 @@ flowchart LR
 - **Projects Dashboard**
   - Create, search, open, and safely delete projects (with a confirmation modal) in responsive **Grid** or **List** layouts.
 - **Multi-Source Knowledge Base**
-  - **PDF** (up to 50 MB) — bordered digital tables (`pdfplumber` → `colspan` HTML), semantic headings, and scanned/image pages (Gemini Vision OCR).
+  - **PDF** (up to 50 MB) — universal, document-agnostic parsing: bordered digital tables (`pdfplumber` → `colspan` HTML), borderless academic (`booktabs`) horizontal-rule tables, automatic 2-column reading order, repeating header/footer & logo/watermark auto-skipping, semantic headings, and scanned/unique-image pages (Gemini Vision OCR).
   - **DOCX** — extracts paragraphs and structured HTML tables (`python-docx`).
   - **CSV** — splits rows into structured HTML table batches (40 rows/chunk).
   - **Website URLs** — fetches and parses clean webpage text and tables via `requests` + `BeautifulSoup`.
 - **Dual PDF Parsing Modes** *(configurable per project in **Settings → PDF parser mode**)*
-  - **Hybrid `pdfplumber` + Gemini Vision (Cloud — default on Streamlit Cloud):** ~150 MB RAM, zero PyTorch, zero system binaries. Extracts bordered HTML tables, performs pure-Python title-based chunking, and routes scanned/image pages to Gemini Vision with prompt-echo stripping.
+  - **Hybrid `pdfplumber` + Gemini Vision (Cloud — default on Streamlit Cloud):** ~150 MB RAM, zero PyTorch, zero system binaries. Combines bordered & `booktabs` table detection with 2D validation, repeating header/footer & watermark MD5 filtering, 2-column gutter detection, pure-Python title-based chunking, and Gemini Vision for scanned/visual pages.
   - **Unstructured `hi_res` (Local / High-RAM):** Uses `unstructured[all-docs]` + `unstructured-inference` with Poppler & Tesseract OCR. Automatically falls back to Hybrid mode if unavailable or out of memory.
 - **Processing Pipeline Modal & Chunk Inspector**
   - Live step-by-step progress: `Save File` → `Queued` → `Partitioning` → `Chunking` → `Summarisation` → `Vectorization & Storage` → `View Chunks`.

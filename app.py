@@ -1,7 +1,8 @@
 """OpenSlate — Multimodal RAG Streamlit Application.
 
-Dark-mode single-app Python UI inspired by the OpenSlate walkthrough screenshots,
-powered by Unstructured.io, Google Gemini, and local ChromaDB from multi_modal_rag.ipynb.
+Dark-mode single-app Python UI powered by Google Gemini, ChromaDB, and SQLite,
+with interchangeable Hybrid pdfplumber + Gemini Vision (cloud) and Unstructured.io
+hi_res (local) document ingestion pipelines.
 """
 
 from __future__ import annotations
@@ -690,9 +691,20 @@ def _pipeline_modal_body(doc_id: str) -> None:
             "queued",
         )
     elif active_tab == "Partitioning":
+        proj_for_doc = db.get_project(doc["project_id"])
+        active_mode = (
+            proj_for_doc["settings"].get("pdf_parser_mode", default_pdf_parser_mode())
+            if proj_for_doc
+            else default_pdf_parser_mode()
+        )
+        part_desc = (
+            "Extracting text, tables, and scanned/visual pages with pdfplumber + Gemini Vision"
+            if active_mode == "gemini_vision" or doc["source_type"].lower() != "pdf"
+            else "Extracting text, tables, and embedded images with Unstructured.io hi_res"
+        )
         _render_step_panel(
             "Partitioning",
-            "Extracting text, tables, and embedded images with Unstructured.io",
+            part_desc,
             steps.get("partitioning"),
             doc,
             "partitioning",
@@ -1347,7 +1359,7 @@ def _render_sources_expander(sources: list[dict[str, Any]]) -> None:
 def render_chat_page(project_id: str, chat_id: str) -> None:
     project = _get_owned_project(project_id)
     conv = db.get_conversation(chat_id)
-    if not project or not conv:
+    if not project or not conv or conv.get("project_id") != project_id:
         go_projects()
         st.rerun()
         return

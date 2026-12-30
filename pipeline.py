@@ -1,34 +1,39 @@
-"""Multimodal RAG ingestion & retrieval pipeline powered by Unstructured, Gemini, and ChromaDB.
+"""Multimodal RAG ingestion & retrieval pipeline for OpenSlate.
 
-Faithfully mirrors the logic from multi_modal_rag.ipynb and extends it to support:
-- PDF (hi_res with images & HTML tables, graceful fallback to fast strategy)
-- DOCX (with HTML table inference)
-- CSV (structured HTML table extraction)
-- Website URL (HTML fetch & partition)
+Supports two PDF parsing modes (plus DOCX, CSV, and website URLs):
+1. Hybrid cloud mode (default on low-RAM hosts):
+   - pdfplumber for digital text, reading order, and tables
+   - Gemini Vision only for scanned pages or pages with unique images/diagrams
+2. Optional local hi_res mode (requires requirements-local.txt):
+   - Unstructured.io partition_* + chunk_by_title
 """
 
 from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import html
+import importlib.util
 import io
-import json
 import re
 import shutil
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
 import db
 from config import (
+    CHROMA_DIR,
     DEFAULT_CHAT_MODEL,
     DEFAULT_COMBINE_UNDER_N_CHARS,
     DEFAULT_EMBEDDING_MODEL,
     DEFAULT_MAX_CHARS,
     DEFAULT_NEW_AFTER_N_CHARS,
     DEFAULT_TOP_K,
+    UPLOADS_DIR,
     default_pdf_parser_mode,
     get_google_api_key,
     get_project_chroma_dir,
@@ -36,33 +41,33 @@ from config import (
 
 ProgressCallback = Callable[[str, dict[str, Any]], None]
 
+# Shared constants
+RETRY_TOKENS = ("429", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED")
+MIN_IMAGE_BYTES = 15_000
+CSV_ROWS_PER_CHUNK = 40
+MAX_URL_TABLES = 10
+EMBED_BATCH_SIZE = 40
+EMBED_BATCH_PAUSE_S = 28.0
+EMBED_QUOTA_WAIT_S = 65.0
 
-# -------------------- Gemini Helpers --------------------
+HEADING_PATTERN = re.compile(
+    r"^(?:\d+(?:\.\d+)*\s+[A-Z]|(?:table|figure|chart|section|chapter|appendix)\b|[IVX]+\.\s+[A-Z])",
+    flags=re.IGNORECASE,
+)
+
+
+# ==============================================================================
+# 1. Gemini API Helpers
+# ==============================================================================
 
 def _require_api_key(api_key: str | None = None) -> str:
     key = (api_key or "").strip() or get_google_api_key()
     if not key:
         raise ValueError(
-            "Missing Google Gemini API key! Please enter your own API key in the main menu "
-            "(left sidebar) first. You can get a free key at https://aistudio.google.com/apikey."
+            "Missing Google Gemini API key. Enter your key in the left sidebar first "
+            "(get a free key at https://aistudio.google.com/apikey)."
         )
     return key
-
-
-def validate_gemini_api_key(api_key: str, chat_model: str = DEFAULT_CHAT_MODEL) -> tuple[bool, str]:
-    """Quickly verify a user-supplied Gemini API key without storing it anywhere."""
-    cleaned = (api_key or "").strip()
-    if len(cleaned) < 15:
-        return False, "API key looks too short. Please paste your full key from Google AI Studio."
-    try:
-        llm = get_gemini_llm(model_name=chat_model, temperature=0, api_key=cleaned)
-        llm.invoke("Reply with OK")
-        return True, "API key verified successfully!"
-    except Exception as exc:
-        msg = str(exc)
-        if "API_KEY_INVALID" in msg.upper() or "401" in msg or "403" in msg or "INVALID" in msg.upper():
-            return False, "Invalid or unauthorized API key. Please check your key in Google AI Studio."
-        return False, f"Could not verify API key: {msg[:180]}"
 
 
 def get_gemini_llm(
@@ -72,11 +77,10 @@ def get_gemini_llm(
 ):
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    resolved_key = _require_api_key(api_key)
     return ChatGoogleGenerativeAI(
         model=model_name,
         temperature=temperature,
-        google_api_key=resolved_key,
+        google_api_key=_require_api_key(api_key),
         timeout=90,
     )
 
@@ -87,110 +91,174 @@ def get_gemini_embeddings(
 ):
     from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
-    resolved_key = _require_api_key(api_key)
     return GoogleGenerativeAIEmbeddings(
         model=model_name,
-        google_api_key=resolved_key,
+        google_api_key=_require_api_key(api_key),
     )
 
 
+def validate_gemini_api_key(api_key: str, chat_model: str = DEFAULT_CHAT_MODEL) -> tuple[bool, str]:
+    """Check that a user-provided Gemini API key works without saving it anywhere."""
+    cleaned = (api_key or "").strip()
+    if len(cleaned) < 15:
+        return False, "API key looks too short. Paste the full key from Google AI Studio."
+    try:
+        get_gemini_llm(model_name=chat_model, temperature=0, api_key=cleaned).invoke("Reply with OK")
+        return True, "API key verified successfully!"
+    except Exception as exc:
+        msg = str(exc)
+        if any(tok in msg.upper() for tok in ("API_KEY_INVALID", "401", "403", "INVALID")):
+            return False, "Invalid or unauthorized API key. Check your key in Google AI Studio."
+        return False, f"Could not verify API key: {msg[:180]}"
+
+
 def extract_response_text(response: Any) -> str:
-    """Safely extract plain text from LangChain Gemini responses."""
+    """Convert a LangChain Gemini response object into plain text."""
     content = getattr(response, "content", response)
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
+        parts = [
+            b if isinstance(b, str) else b.get("text", "")
+            for b in content
+            if isinstance(b, str) or (isinstance(b, dict) and b.get("type") == "text")
+        ]
         return "\n".join(parts).strip()
     return str(content)
 
 
 def invoke_with_retry(llm: Any, messages: list[Any], max_retries: int = 4, base_delay: float = 5.0):
-    """Invoke Gemini with exponential backoff on free-tier rate limits / transient errors."""
-    retry_tokens = ("429", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED")
+    """Call Gemini with exponential backoff on temporary rate-limit or network errors."""
     for attempt in range(max_retries):
         try:
             return llm.invoke(messages)
         except Exception as exc:
-            err_str = str(exc).upper()
-            if attempt < max_retries - 1 and any(tok in err_str for tok in retry_tokens):
-                wait_time = base_delay * (2 ** attempt)
-                time.sleep(wait_time)
+            is_retryable = any(tok in str(exc).upper() for tok in RETRY_TOKENS)
+            if attempt < max_retries - 1 and is_retryable:
+                time.sleep(base_delay * (2 ** attempt))
             else:
                 raise
 
 
-# -------------------- Lightweight Pure-Python + Gemini Vision Parsers --------------------
+# ==============================================================================
+# 2. Shared Text, Table, URL & Image Helpers
+# ==============================================================================
 
-def _split_text_to_chunks(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[str]:
-    """Split text cleanly by paragraphs/lines without cutting words in half."""
+def _split_text(text: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[str]:
+    """Split long text on paragraph boundaries (falling back to lines, then slices)."""
     cleaned = (text or "").strip()
     if not cleaned:
         return []
     if len(cleaned) <= max_chars:
         return [cleaned]
 
-    parts: list[str] = []
-    paragraphs = re.split(r"\n{2,}", cleaned)
+    chunks: list[str] = []
     current = ""
-    for para in paragraphs:
-        p = para.strip()
-        if not p:
+    for para in re.split(r"\n{2,}", cleaned):
+        para = para.strip()
+        if not para:
             continue
-        if len(p) > max_chars:
+        if len(para) > max_chars:
             if current:
-                parts.append(current.strip())
+                chunks.append(current)
                 current = ""
-            # Fallback to line split, then hard slice
-            line_buf = ""
-            for line in p.splitlines():
-                if len(line_buf) + len(line) + 1 <= max_chars:
-                    line_buf = f"{line_buf}\n{line}".strip()
-                else:
-                    if line_buf:
-                        parts.append(line_buf)
-                    if len(line) > max_chars:
-                        for i in range(0, len(line), max_chars):
-                            parts.append(line[i : i + max_chars])
-                        line_buf = ""
-                    else:
-                        line_buf = line
-            if line_buf:
-                parts.append(line_buf)
-        elif len(current) + len(p) + 2 <= max_chars:
-            current = f"{current}\n\n{p}".strip()
+            for start in range(0, len(para), max_chars):
+                chunks.append(para[start : start + max_chars].strip())
+        elif not current:
+            current = para
+        elif len(current) + len(para) + 2 <= max_chars:
+            current = f"{current}\n\n{para}"
         else:
-            if current:
-                parts.append(current.strip())
-            current = p
+            chunks.append(current)
+            current = para
     if current:
-        parts.append(current.strip())
-    return parts
+        chunks.append(current)
+    return chunks
+
+
+def _rows_to_html_table(rows: list[list[Any]], validate_2d: bool = True) -> tuple[str, str]:
+    """Convert table rows into colspan-aware HTML and pipe-separated plain text.
+
+    When validate_2d=True (used for PDF table detection), rejects single-column boxes
+    or underlined text frames that only look like tables to layout parsers.
+    """
+    clean_rows: list[list[str | None]] = []
+    for raw_row in rows:
+        if not raw_row:
+            continue
+        row = [None if c is None else re.sub(r"\s+", " ", str(c).strip()) for c in raw_row]
+        if any(row):
+            clean_rows.append(row)
+
+    if not clean_rows:
+        return "", ""
+
+    max_cols = max(len(r) for r in clean_rows)
+    if max_cols < 2:
+        return "", ""
+
+    if validate_2d:
+        if len(clean_rows) == 1:
+            # Allow a single-row continuation table only when it has 3+ filled columns
+            if sum(1 for c in clean_rows[0] if c) < 3:
+                return "", ""
+        else:
+            filled_rows = sum(1 for r in clean_rows if sum(1 for c in r if c) >= 2)
+            if filled_rows < 2 or (filled_rows / len(clean_rows)) < 0.4:
+                return "", ""
+
+    html_rows: list[str] = []
+    text_lines: list[str] = []
+    for r_idx, row in enumerate(clean_rows):
+        padded = row + [""] * (max_cols - len(row))
+        tag = "th" if r_idx == 0 else "td"
+        cells_html: list[str] = []
+        cells_text: list[str] = []
+        col = 0
+        while col < max_cols:
+            text_val = padded[col] or ""
+            span = 1
+            while col + span < max_cols and padded[col + span] is None:
+                span += 1
+            attr = f' colspan="{span}"' if span > 1 else ""
+            cells_html.append(f"<{tag}{attr}>{html.escape(text_val)}</{tag}>")
+            if text_val:
+                cells_text.append(text_val)
+            col += span
+        html_rows.append(f"<tr>{''.join(cells_html)}</tr>")
+        if cells_text:
+            text_lines.append(" | ".join(cells_text))
+
+    thead = f"<thead>{html_rows[0]}</thead>"
+    tbody = f"<tbody>{''.join(html_rows[1:])}</tbody>" if len(html_rows) > 1 else ""
+    return f"<table>{thead}{tbody}</table>", "\n".join(text_lines)
+
+
+def _fetch_url_html(url: str, timeout: int = 20) -> str:
+    import requests
+
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; OpenSlateRAG/1.0)"}
+    resp = requests.get(url, headers=headers, timeout=timeout)
+    resp.raise_for_status()
+    return resp.text
 
 
 def _render_pdf_page_jpeg_b64(pdf_path: Path, page_index: int, max_width: int = 1280) -> str:
-    """Render a single PDF page to a compact JPEG base64 string with minimal RAM."""
+    """Render one PDF page to a compact JPEG base64 string using minimal RAM."""
     import pypdfium2 as pdfium
 
     pdf_doc = pdfium.PdfDocument(str(pdf_path))
     try:
         page = pdf_doc[page_index]
         bitmap = page.render(scale=1.5)
-        pil_img = bitmap.to_pil().convert("RGB")
-        if pil_img.width > max_width:
-            ratio = max_width / float(pil_img.width)
-            pil_img = pil_img.resize((max_width, max(1, int(pil_img.height * ratio))))
+        img = bitmap.to_pil().convert("RGB")
+        if img.width > max_width:
+            img = img.resize((max_width, max(1, int(img.height * max_width / img.width))))
         buf = io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=78, optimize=True)
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        img.save(buf, format="JPEG", quality=78, optimize=True)
         bitmap.close()
         page.close()
-        return b64
+        return base64.b64encode(buf.getvalue()).decode("ascii")
     finally:
         pdf_doc.close()
 
@@ -201,461 +269,363 @@ def _transcribe_page_with_gemini(
     chat_model: str,
     api_key: str,
 ) -> tuple[str, list[str]]:
-    """Use Gemini Vision to transcribe a scanned/visual PDF page + extract HTML tables."""
+    """Use Gemini Vision to transcribe a visual/scanned PDF page and extract HTML tables."""
     from langchain_core.messages import HumanMessage
 
     llm = get_gemini_llm(model_name=chat_model, temperature=0, api_key=api_key)
     prompt = (
-        f"Analyze Page {page_num} of this document image accurately.\n"
-        "1. Transcribe ALL visible text, headings, numbers, dates, and footnotes verbatim.\n"
-        "2. If there are ANY tables, reproduce each table accurately as valid HTML "
-        "(using <table>, <thead>, <tbody>, <tr>, <th>, <td>).\n"
-        "3. If there are charts, diagrams, stamps, or figures, describe their exact content "
-        "and data points thoroughly.\n"
-        "Do not omit rows, columns, or small print. Return only the extracted content with no preamble."
+        f"Extract all content from Page {page_num}. "
+        "Transcribe visible text, headings, numbers, and footnotes verbatim. "
+        "Convert any tables to valid HTML (<table>...</table>). "
+        "Describe charts or diagrams accurately. Return only the extracted content."
     )
-    message = HumanMessage(
+    msg = HumanMessage(
         content=[
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
         ]
     )
-    response = invoke_with_retry(llm, [message])
-    text_out = extract_response_text(response)
-    # Strip any echoed instruction lines if the model repeats the prompt header
-    echo_prefixes = (
-        "transcribe all visible text",
-        "if there are any tables",
-        "if there are charts",
-        "do not omit rows",
-        "analyze page ",
-    )
-    cleaned_lines = [
-        ln for ln in text_out.splitlines()
-        if not ln.strip().lstrip("123.-* ").lower().startswith(echo_prefixes)
-    ]
-    text_out = "\n".join(cleaned_lines).strip()
+    text_out = extract_response_text(invoke_with_retry(llm, [msg])).strip()
     tables_html = re.findall(r"<table[\s\S]*?</table>", text_out, flags=re.IGNORECASE)
     return text_out, tables_html
 
 
-def _page_has_substantial_images(page: Any, min_bytes: int = 15000) -> bool:
-    """Return True if a PDF page contains non-trivial embedded images (not tiny icons/stamps)."""
-    try:
-        imgs = getattr(page, "images", None)
-        if not imgs:
-            return False
-        for img in imgs:
-            data = getattr(img, "data", b"")
-            if data and len(data) >= min_bytes:
-                return True
-    except Exception:
-        return False
-    return False
+# ==============================================================================
+# 3. Hybrid PDF Parser (pdfplumber + Title Chunking + Gemini Vision)
+# ==============================================================================
+
+def _bbox_contains_word(word: dict[str, Any], bbox: tuple[float, float, float, float]) -> bool:
+    cx = (word["x0"] + word["x1"]) * 0.5
+    cy = (word["top"] + word["bottom"]) * 0.5
+    return (bbox[0] - 2) <= cx <= (bbox[2] + 2) and (bbox[1] - 2) <= cy <= (bbox[3] + 2)
 
 
-_TITLE_PATTERN = re.compile(
-    r"^(?:"
-    r"\d+\.\d*(?:\.\d+)?\s+[A-Z]|"
-    r"(?:TABLE|Table)\s*[-:]?\s*[A-Z0-9]|"
-    r"(?:APPENDIX|Appendix)\s+[IVX]+|"
-    r"(?:I|II|III|IV|V|VI|VII|VIII|IX|X)+\.\s+[A-Z]|"
-    r"NORMS FOR|APPENDICES|Overall Grading|Note\s*:|"
-    r"[A-Z]\.\s+[A-Z][a-zA-Z]+"
-    r")"
-)
+def _find_horizontal_rule_tables(
+    page: Any,
+    existing_bboxes: list[tuple[float, float, float, float]],
+) -> list[dict[str, Any]]:
+    """Find borderless tables drawn with 3 horizontal rules (common in academic papers)."""
+    pw, ph = float(page.width or 600), float(page.height or 800)
+    raw_rules: list[tuple[float, float, float]] = []
 
+    for obj in list(getattr(page, "lines", []) or []) + list(getattr(page, "rects", []) or []):
+        h = abs(float(obj.get("bottom", 0)) - float(obj.get("top", 0)))
+        x0, x1 = float(obj.get("x0", 0)), float(obj.get("x1", 0))
+        y = (float(obj.get("top", 0)) + float(obj.get("bottom", 0))) * 0.5
+        if h <= 2.5 and (x1 - x0) >= pw * 0.35 and ph * 0.08 <= y <= ph * 0.92:
+            if not any(b[0] - 3 <= (x0 + x1) * 0.5 <= b[2] + 3 and b[1] - 3 <= y <= b[3] + 3 for b in existing_bboxes):
+                raw_rules.append((y, x0, x1))
 
-def _table_rows_to_html_and_text(rows: list[list[Any]]) -> tuple[str, str]:
-    """Convert pdfplumber extracted table rows into clean colspan-aware HTML + plain text."""
-    clean_rows: list[list[str | None]] = []
-    for raw_row in rows:
-        if not raw_row:
+    # Merge line segments sitting on the same y-position
+    raw_rules.sort()
+    rules: list[tuple[float, float, float]] = []
+    for y, x0, x1 in raw_rules:
+        if rules and abs(y - rules[-1][0]) <= 2.0:
+            py, px0, px1 = rules[-1]
+            rules[-1] = (py, min(px0, x0), max(px1, x1))
+        else:
+            rules.append((y, x0, x1))
+
+    tables: list[dict[str, Any]] = []
+    skip_until_y = -1.0
+    for i in range(len(rules) - 2):
+        y1, x0_1, x1_1 = rules[i]
+        y2, x0_2, _ = rules[i + 1]
+        y3, x0_3, x1_3 = rules[i + 2]
+        if y1 < skip_until_y:
             continue
-        cleaned = [
-            None if cell is None else re.sub(r"\s+", " ", str(cell).strip())
-            for cell in raw_row
-        ]
-        # Skip completely empty rows
-        if not any(c for c in cleaned):
+        aligned = abs(x0_1 - x0_2) <= 25 and abs(x0_2 - x0_3) <= 25 and abs(x1_1 - x1_3) <= 45
+        if not (aligned and 8 <= (y2 - y1) <= 55 and 20 <= (y3 - y2) <= 450):
             continue
-        clean_rows.append(cleaned)
-
-    if not clean_rows:
-        return "", ""
-
-    max_cols = max(len(r) for r in clean_rows)
-    if max_cols < 2 or len(clean_rows) < 2:
-        return "", ""
-
-    html_rows: list[str] = []
-    text_lines: list[str] = []
-
-    for r_idx, row in enumerate(clean_rows):
-        padded: list[str | None] = list(row) + [""] * (max_cols - len(row))
-        tag = "th" if r_idx == 0 else "td"
-        cells_html: list[str] = []
-        cells_text: list[str] = []
-        col = 0
-        while col < max_cols:
-            val = padded[col]
-            text_val = "" if val is None else val
-            span = 1
-            while col + span < max_cols and padded[col + span] is None:
-                span += 1
-            attr = f' colspan="{span}"' if span > 1 else ""
-            cells_html.append(f"<{tag}{attr}>{html.escape(text_val)}</{tag}>")
-            if text_val:
-                cells_text.append(text_val)
-            col += span
-        html_rows.append("<tr>" + "".join(cells_html) + "</tr>")
-        if cells_text:
-            text_lines.append(" | ".join(cells_text))
-
-    thead = f"<thead>{html_rows[0]}</thead>"
-    tbody = f"<tbody>{''.join(html_rows[1:])}</tbody>" if len(html_rows) > 1 else ""
-    return f"<table>{thead}{tbody}</table>", "\n".join(text_lines)
+        bbox = (max(0.0, min(x0_1, x0_2, x0_3) - 2), max(0.0, y1 - 2), min(pw, max(x1_1, x1_3) + 2), min(ph, y3 + 2))
+        try:
+            rows = page.crop(bbox).extract_table(
+                {"vertical_strategy": "text", "horizontal_strategy": "text", "text_x_tolerance": 1.5, "min_words_vertical": 2}
+            )
+        except Exception:
+            rows = None
+        if rows:
+            t_html, t_text = _rows_to_html_table(rows, validate_2d=True)
+            if t_html:
+                tables.append({"bbox": bbox, "top": bbox[1], "html": t_html, "text": t_text})
+                skip_until_y = y3 + 2
+    return tables
 
 
-def _is_heading_line(line_text: str, is_bold: bool, avg_size: float, body_size: float) -> bool:
-    s = line_text.strip()
-    if not s or len(s) > 160 or len(s) < 3:
+def _detect_two_column_gutter(words: list[dict[str, Any]], pw: float, ph: float) -> float | None:
+    """Return center x-coordinate of an empty vertical gutter if the page has 2 columns."""
+    body = [w for w in words if ph * 0.08 < w["top"] < ph * 0.92]
+    if len(body) < 60:
+        return None
+    lo, hi = int(pw * 0.40), int(pw * 0.60)
+    used = [False] * (hi - lo + 1)
+    for w in body:
+        for x in range(max(lo, int(w["x0"])), min(hi, int(w["x1"])) + 1):
+            used[x - lo] = True
+
+    # Find widest empty strip inside the central 20% of the page
+    best_start, best_len, cur = -1, 0, -1
+    for i, occupied in enumerate(used):
+        if not occupied:
+            cur = i if cur == -1 else cur
+            if (i - cur + 1) > best_len:
+                best_start, best_len = cur, i - cur + 1
+        else:
+            cur = -1
+
+    if best_len < 7:
+        return None
+    gx = lo + best_start + best_len * 0.5
+    left_n = sum(1 for w in body if w["x1"] <= gx)
+    right_n = sum(1 for w in body if w["x0"] >= gx)
+    return gx if (left_n >= 25 and right_n >= 25) else None
+
+
+def _group_into_lines(words: list[dict[str, Any]], tol: float, col: int = 0) -> list[dict[str, Any]]:
+    lines: list[dict[str, Any]] = []
+    for w in sorted(words, key=lambda w: (round(w["top"], 1), w["x0"])):
+        if not lines or abs(w["top"] - lines[-1]["top"]) > tol:
+            lines.append({"top": w["top"], "bottom": w["bottom"], "words": [w], "col": col})
+        else:
+            lines[-1]["words"].append(w)
+            lines[-1]["bottom"] = max(lines[-1]["bottom"], w["bottom"])
+    return lines
+
+
+def _is_heading(text: str, words: list[dict[str, Any]], body_size: float) -> bool:
+    s = text.strip()
+    if len(s) < 3 or len(s) > 150 or s.endswith((",", ";")):
         return False
-    # Ignore running gazette headers / page numbers
-    if re.match(r"^\d{1,4}$", s):
-        return False
-    if "THE GAZETTE OF INDIA" in s.upper() or "PART III" in s.upper():
-        return False
-    if s.endswith((",", ";")):
-        return False
-    if _TITLE_PATTERN.match(s) and (is_bold or len(s) <= 105):
-        return True
-    if avg_size >= body_size + 1.2 and len(s) <= 120:
-        return True
-    if is_bold and len(s) <= 95 and not s.endswith("."):
-        return True
-    return False
+    total = sum(len(w["text"]) for w in words) or 1
+    bold_ratio = sum(
+        len(w["text"]) for w in words if any(k in str(w.get("fontname", "")).lower() for k in ("bold", "black", "heavy"))
+    ) / total
+    avg_size = sum(float(w.get("size", body_size)) for w in words) / len(words)
+    return (
+        avg_size >= body_size + 1.2
+        or (bold_ratio >= 0.6 and not s.endswith("."))
+        or bool(HEADING_PATTERN.match(s) and (bold_ratio >= 0.6 or len(s) <= 105))
+    )
 
 
-def _bbox_overlaps(word_bbox: tuple[float, float, float, float], table_bbox: tuple[float, float, float, float], pad: float = 2.0) -> bool:
-    wx0, wtop, wx1, wbottom = word_bbox
-    tx0, ttop, tx1, tbottom = table_bbox
-    cx = (wx0 + wx1) * 0.5
-    cy = (wtop + wbottom) * 0.5
-    return (tx0 - pad) <= cx <= (tx1 + pad) and (ttop - pad) <= cy <= (tbottom + pad)
-
-
-def _extract_pdf_elements_with_pdfplumber(pdf_path: Path) -> tuple[list[dict[str, Any]], int, int]:
-    """Extract ordered Title / Text / Table / Vision elements using pdfplumber + pypdf.
-
-    Lightweight (~20 MB extra RAM, zero PyTorch/Poppler/Tesseract) while preserving
-    real HTML tables and semantic reading order like Unstructured hi_res.
-    """
+def _extract_pdf_elements(pdf_path: Path) -> tuple[list[dict[str, Any]], int, int]:
+    """Extract ordered title/text/table/vision elements from any PDF using minimal RAM."""
     import pdfplumber
     from pypdf import PdfReader
 
     reader = PdfReader(str(pdf_path))
     total_pages = len(reader.pages)
-    elements: list[dict[str, Any]] = []
-    table_count = 0
-    vision_count = 0
+
+    # Pre-scan page text & large image hashes so repeating logos/watermarks are ignored
+    img_counts: Counter[str] = Counter()
+    page_info: list[tuple[str, bool, list[str]]] = []
+    for pg in reader.pages:
+        text = (pg.extract_text() or "").strip()
+        imgs = list(getattr(pg, "images", []) or [])
+        big_hashes = list({hashlib.md5(im.data).hexdigest() for im in imgs if getattr(im, "data", b"") and len(im.data) >= MIN_IMAGE_BYTES})
+        img_counts.update(big_hashes)
+        page_info.append((text, bool(imgs), big_hashes))
+
+    repeating_logos = {h for h, cnt in img_counts.items() if total_pages >= 4 and cnt >= 3}
+
+    # Pass 1: Read tables and visual lines per page; track repeating margin headers/footers
+    margin_counts: Counter[str] = Counter()
+    pages_data: list[dict[str, Any]] = []
+    table_total = 0
+    vision_total = 0
 
     with pdfplumber.open(str(pdf_path)) as pdf:
         for idx, page in enumerate(pdf.pages):
             pnum = idx + 1
-            pypdf_page = reader.pages[idx]
-            pypdf_text = (pypdf_page.extract_text() or "").strip()
-            has_big_img = _page_has_substantial_images(pypdf_page)
+            pw, ph = float(page.width or 600), float(page.height or 800)
+            pypdf_text, has_any_img, big_hashes = page_info[idx]
+            has_unique_img = any(h not in repeating_logos for h in big_hashes)
 
-            # Scanned / image-heavy page -> route to Gemini Vision
-            if len(pypdf_text) < 150 or has_big_img:
-                elements.append(
-                    {
-                        "kind": "vision_page",
-                        "page_number": pnum,
-                        "page_index": idx,
-                        "text": pypdf_text,
-                        "table_html": "",
-                    }
-                )
-                vision_count += 1
+            if len(pypdf_text) < 40 or (len(pypdf_text) < 150 and has_any_img) or has_unique_img:
+                pages_data.append({"vision": True, "page": pnum, "idx": idx, "text": pypdf_text})
+                vision_total += 1
                 continue
 
-            # Detect real multi-column tables (filtering out 1-column decorative boxes)
-            found_tables = page.find_tables() or []
-            table_items: list[dict[str, Any]] = []
-            valid_bboxes: list[tuple[float, float, float, float]] = []
-            for t in found_tables:
-                try:
-                    raw_rows = t.extract()
-                except Exception:
+            # Bordered tables first, then borderless horizontal-rule tables
+            tables: list[dict[str, Any]] = []
+            bboxes: list[tuple[float, float, float, float]] = []
+            for t in page.find_tables() or []:
+                tb = t.bbox
+                if tb[3] < ph * 0.08 or tb[1] > ph * 0.92:
                     continue
-                t_html, t_text = _table_rows_to_html_and_text(raw_rows or [])
-                if not t_html:
-                    continue
-                valid_bboxes.append(t.bbox)
-                table_items.append(
-                    {
-                        "top": t.bbox[1],
-                        "kind": "table",
-                        "page_number": pnum,
-                        "text": t_text,
-                        "table_html": t_html,
-                    }
-                )
-                table_count += 1
+                t_html, t_text = _rows_to_html_table(t.extract() or [], validate_2d=True)
+                if t_html:
+                    bboxes.append(tb)
+                    tables.append({"top": tb[1], "kind": "table", "text": t_text, "html": t_html})
+            for bt in _find_horizontal_rule_tables(page, bboxes):
+                bboxes.append(bt["bbox"])
+                tables.append({"top": bt["top"], "kind": "table", "text": bt["text"], "html": bt["html"]})
+            table_total += len(tables)
 
-            # Extract non-table words with font style info for title detection
-            words = page.extract_words(
-                use_text_flow=False,
-                keep_blank_chars=False,
-                extra_attrs=["fontname", "size"],
-            ) or []
-            outside_words = [
-                w
-                for w in words
-                if not any(
-                    _bbox_overlaps((w["x0"], w["top"], w["x1"], w["bottom"]), tb)
-                    for tb in valid_bboxes
-                )
-            ]
-
-            # Estimate body font size on this page
-            sizes = [float(w.get("size", 10.0)) for w in outside_words if w.get("text", "").strip()]
+            # Extract words outside table regions (x_tolerance=1.5 fixes tight-kerning PDFs)
+            all_words = page.extract_words(x_tolerance=1.5, y_tolerance=3.0, extra_attrs=["fontname", "size"]) or []
+            words = [w for w in all_words if not any(_bbox_contains_word(w, b) for b in bboxes)]
+            sizes = [float(w.get("size", 10)) for w in words if w.get("text", "").strip()]
             body_size = sorted(sizes)[len(sizes) // 2] if sizes else 10.0
+            line_tol = max(2.5, body_size * 0.42)
 
-            # Group words into visual lines by vertical coordinate (top)
-            lines: list[dict[str, Any]] = []
-            outside_words.sort(key=lambda w: (round(w["top"], 1), w["x0"]))
-            for w in outside_words:
-                wtop = float(w["top"])
-                if not lines or abs(wtop - lines[-1]["top"]) > 4.0:
-                    lines.append({"top": wtop, "words": [w]})
-                else:
-                    lines[-1]["words"].append(w)
-
-            # Build reading-order text/title elements interleaved with table elements
-            text_items: list[dict[str, Any]] = []
-            for line in lines:
-                line_words = sorted(line["words"], key=lambda w: w["x0"])
-                ltxt = " ".join(w["text"] for w in line_words).strip()
-                if not ltxt:
-                    continue
-                # Skip top/bottom gazette running chrome lines (English + KrutiDev Hindi header)
-                l_upper = ltxt.upper()
-                if line["top"] < 72 and (
-                    "GAZETTE OF INDIA" in l_upper
-                    or "PART III" in l_upper
-                    or re.match(r"^\d{1,3}$", ltxt)
-                    or "VKJ.K" in l_upper
-                    or "HKKX" in l_upper
-                    or "HKKJR" in l_upper
-                    or "VLK/KJ.K" in l_upper
-                    or "[भाग" in ltxt
-                ):
-                    continue
-                bold_chars = sum(
-                    len(w["text"])
-                    for w in line_words
-                    if "bold" in str(w.get("fontname", "")).lower()
-                    or "black" in str(w.get("fontname", "")).lower()
-                    or "heavy" in str(w.get("fontname", "")).lower()
+            gutter = _detect_two_column_gutter(words, pw, ph)
+            if gutter is not None:
+                span = [w for w in words if w["x0"] < gutter < w["x1"]]
+                left = [w for w in words if w["x1"] <= gutter]
+                right = [w for w in words if w["x0"] >= gutter]
+                lines = (
+                    _group_into_lines(span, line_tol, 0)
+                    + _group_into_lines(left, line_tol, 1)
+                    + _group_into_lines(right, line_tol, 2)
                 )
-                total_chars = sum(len(w["text"]) for w in line_words) or 1
-                is_bold = (bold_chars / total_chars) >= 0.6
-                avg_size = sum(float(w.get("size", body_size)) for w in line_words) / len(line_words)
-                kind = "title" if _is_heading_line(ltxt, is_bold, avg_size, body_size) else "text"
-                text_items.append({"top": line["top"], "kind": kind, "page_number": pnum, "text": ltxt})
+            else:
+                lines = _group_into_lines(words, line_tol, 0)
 
-            # Merge consecutive non-title text lines into paragraphs (until vertical gap or title)
-            page_stream = sorted(text_items + table_items, key=lambda it: it["top"])
-            para_buf: list[str] = []
-            para_top: float | None = None
-            last_top: float | None = None
+            seen_margin: set[str] = set()
+            prepared: list[dict[str, Any]] = []
+            for ln in lines:
+                lwords = sorted(ln["words"], key=lambda w: w["x0"])
+                text = " ".join(w["text"] for w in lwords).strip()
+                if not text:
+                    continue
+                in_margin = ln["top"] < ph * 0.09 or ln["bottom"] > ph * 0.93
+                norm = re.sub(r"\d+", "#", text.lower())
+                if in_margin:
+                    seen_margin.add(norm)
+                prepared.append({"top": ln["top"], "col": ln["col"], "words": lwords, "text": text, "margin": in_margin, "norm": norm})
+            margin_counts.update(seen_margin)
+            pages_data.append({"vision": False, "page": pnum, "ph": ph, "body_size": body_size, "lines": prepared, "tables": tables})
 
-            def flush_para() -> None:
-                nonlocal para_buf, para_top, last_top
-                if para_buf:
-                    elements.append(
-                        {
-                            "kind": "text",
-                            "page_number": pnum,
-                            "text": " ".join(para_buf).strip(),
-                            "table_html": "",
-                        }
-                    )
-                    para_buf = []
-                    para_top = None
-                    last_top = None
+    # Any top/bottom margin line repeated across multiple pages is a running header/footer
+    min_rep = 3 if total_pages >= 6 else max(2, total_pages // 2)
+    repeating_headers = {n for n, c in margin_counts.items() if total_pages >= 3 and c >= min_rep}
 
-            for it in page_stream:
-                if it["kind"] == "table":
-                    flush_para()
-                    elements.append(
-                        {
-                            "kind": "table",
-                            "page_number": pnum,
-                            "text": it["text"],
-                            "table_html": it["table_html"],
-                        }
-                    )
-                elif it["kind"] == "title":
-                    flush_para()
-                    elements.append(
-                        {
-                            "kind": "title",
-                            "page_number": pnum,
-                            "text": it["text"],
-                            "table_html": "",
-                        }
-                    )
-                else:
-                    if last_top is not None and (it["top"] - last_top) > 16.0:
-                        flush_para()
-                    if para_top is None:
-                        para_top = it["top"]
-                    para_buf.append(it["text"])
-                    last_top = it["top"]
-            flush_para()
+    # Pass 2: Build clean reading-order elements
+    elements: list[dict[str, Any]] = []
+    for pd in pages_data:
+        pnum = pd["page"]
+        if pd["vision"]:
+            elements.append({"kind": "vision", "page": pnum, "idx": pd["idx"], "text": pd["text"], "html": ""})
+            continue
 
-    return elements, table_count, vision_count
+        body_size = pd["body_size"]
+        text_items: list[dict[str, Any]] = []
+        for ln in pd["lines"]:
+            t = ln["text"]
+            is_pg_num = bool(re.match(r"^(?:\d{1,4}|page\s+\d+(?:\s*(?:of|/)\s*\d+)?)$", t, flags=re.IGNORECASE))
+            if ln["margin"] and (is_pg_num or ln["norm"] in repeating_headers):
+                continue
+            kind = "title" if _is_heading(t, ln["words"], body_size) else "text"
+            text_items.append({"top": ln["top"], "col": ln["col"], "kind": kind, "text": t, "html": ""})
+
+        # Keep column reading order on 2-column pages
+        if any(it["col"] in (1, 2) for it in text_items):
+            top_tbl = [tb for tb in pd["tables"] if tb["top"] < pd["ph"] * 0.5]
+            bot_tbl = [tb for tb in pd["tables"] if tb["top"] >= pd["ph"] * 0.5]
+            stream = (
+                sorted([it for it in text_items if it["col"] == 0] + top_tbl, key=lambda x: x["top"])
+                + sorted([it for it in text_items if it["col"] == 1], key=lambda x: x["top"])
+                + sorted([it for it in text_items if it["col"] == 2], key=lambda x: x["top"])
+                + sorted(bot_tbl, key=lambda x: x["top"])
+            )
+        else:
+            stream = sorted(text_items + pd["tables"], key=lambda x: x["top"])
+
+        para_gap = max(12.0, body_size * 1.55)
+        buf: list[str] = []
+        last_top: float | None = None
+        last_col: int | None = None
+
+        def flush_buf() -> None:
+            nonlocal buf, last_top, last_col
+            if buf:
+                elements.append({"kind": "text", "page": pnum, "text": " ".join(buf), "html": ""})
+                buf, last_top, last_col = [], None, None
+
+        for it in stream:
+            if it["kind"] in ("table", "title"):
+                flush_buf()
+                elements.append({"kind": it["kind"], "page": pnum, "text": it["text"], "html": it["html"]})
+            else:
+                col = it.get("col", 0)
+                if (last_col is not None and col != last_col) or (last_top is not None and it["top"] - last_top > para_gap):
+                    flush_buf()
+                buf.append(it["text"])
+                last_top, last_col = it["top"], col
+        flush_buf()
+
+    return elements, table_total, vision_total
 
 
-def _chunk_elements_by_title(
+def _chunk_by_title(
     elements: list[dict[str, Any]],
-    max_characters: int = DEFAULT_MAX_CHARS,
-    new_after_n_chars: int = DEFAULT_NEW_AFTER_N_CHARS,
-    combine_text_under_n_chars: int = DEFAULT_COMBINE_UNDER_N_CHARS,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    new_after: int = DEFAULT_NEW_AFTER_N_CHARS,
+    combine_under: int = DEFAULT_COMBINE_UNDER_N_CHARS,
 ) -> list[dict[str, Any]]:
-    """Pure-Python equivalent of Unstructured's chunk_by_title().
-
-    - Keeps headings paired with the paragraphs and tables underneath them.
-    - Never slices an HTML table in half.
-    - Preserves page numbers, table HTML lists, and dedicated vision-page chunks.
-    """
+    """Group elements under their section heading without ever splitting a table in half."""
     chunks: list[dict[str, Any]] = []
-    cur_texts: list[str] = []
-    cur_tables: list[str] = []
-    cur_page: int | None = None
-    cur_len = 0
+    texts: list[str] = []
+    tables: list[str] = []
+    page: int | None = None
+    size = 0
 
     def flush() -> None:
-        nonlocal cur_texts, cur_tables, cur_page, cur_len
-        if not cur_texts and not cur_tables:
-            return
-        types = ["text"]
-        if cur_tables:
-            types.append("table")
-        chunks.append(
-            {
-                "page_number": cur_page,
-                "text": "\n\n".join(t for t in cur_texts if t).strip(),
-                "tables": list(cur_tables),
-                "images": [],
+        nonlocal texts, tables, page, size
+        if texts or tables:
+            chunks.append({
+                "page_number": page,
+                "text": "\n\n".join(texts).strip(),
+                "tables": list(tables),
                 "needs_vision": False,
-                "types": types,
-            }
-        )
-        cur_texts = []
-        cur_tables = []
-        cur_page = None
-        cur_len = 0
+                "types": ["text", "table"] if tables else ["text"],
+            })
+        texts, tables, page, size = [], [], None, 0
 
     for el in elements:
-        kind = el["kind"]
-        etxt = (el.get("text") or "").strip()
-        ehtml = el.get("table_html") or ""
-        epage = el.get("page_number")
+        kind, txt, t_html, pg = el["kind"], el["text"].strip(), el["html"], el["page"]
 
-        # Vision/scanned page stays as its own clean multimodal chunk
-        if kind == "vision_page":
+        if kind == "vision":
             flush()
-            chunks.append(
-                {
-                    "page_number": epage,
-                    "page_index": el["page_index"],
-                    "text": etxt,
-                    "tables": [],
-                    "images": [],
-                    "needs_vision": True,
-                    "types": ["text", "image"],
-                }
-            )
+            chunks.append({"page_number": pg, "page_index": el["idx"], "text": txt, "tables": [], "needs_vision": True, "types": ["text", "image"]})
+            continue
+        if not txt and not t_html:
             continue
 
-        if not etxt and not ehtml:
-            continue
-
-        el_len = len(etxt)
-
-        # Title starts a new section chunk (once current chunk exceeds combine threshold)
         if kind == "title":
-            if cur_len >= combine_text_under_n_chars or cur_tables:
+            if size >= combine_under or tables:
                 flush()
-            if cur_page is None:
-                cur_page = epage
-            cur_texts.append(etxt)
-            cur_len += el_len + 2
-            continue
-
-        # Table element: keep whole (never split mid-table) and prefer pairing with its own page's title
-        if kind == "table":
-            # Flush if buffer already has a table, came from a previous page, or would get too big
-            if cur_tables or (cur_page is not None and cur_page != epage) or (cur_len > 600 and cur_len + el_len > max_characters):
+        elif kind == "table":
+            if tables or (page is not None and page != pg) or (size > 600 and size + len(txt) > max_chars):
                 flush()
-            if cur_page is None:
-                cur_page = epage
-            if etxt:
-                cur_texts.append(etxt)
-            if ehtml:
-                cur_tables.append(ehtml)
-            cur_len += el_len + 2
-            # If this table is very large, flush right after so it stands cleanly on its own
-            if cur_len >= new_after_n_chars:
-                flush()
-            continue
-
-        # Regular text element
-        if el_len > max_characters:
+        elif len(txt) > max_chars:
             flush()
-            for piece in _split_text_to_chunks(etxt, max_chars=max_characters):
-                chunks.append(
-                    {
-                        "page_number": epage,
-                        "text": piece,
-                        "tables": [],
-                        "images": [],
-                        "needs_vision": False,
-                        "types": ["text"],
-                    }
-                )
+            for piece in _split_text(txt, max_chars):
+                chunks.append({"page_number": pg, "text": piece, "tables": [], "needs_vision": False, "types": ["text"]})
             continue
-
-        # Soft break after new_after_n_chars or hard break at max_characters
-        if cur_len > 0 and (
-            cur_len + el_len > max_characters
-            or (cur_len >= new_after_n_chars and el_len >= 120)
-        ):
+        elif size > 0 and (size + len(txt) > max_chars or (size >= new_after and len(txt) >= 120)):
             flush()
 
-        if cur_page is None:
-            cur_page = epage
-        cur_texts.append(etxt)
-        cur_len += el_len + 2
-
+        page = pg if page is None else page
+        if txt:
+            texts.append(txt)
+            size += len(txt) + 2
+        if t_html:
+            tables.append(t_html)
+            if size >= new_after:
+                flush()
     flush()
 
-    # Combine tiny trailing text-only chunks with previous text chunk when safe
+    # Merge tiny trailing text-only chunks back into the previous text chunk when safe
     merged: list[dict[str, Any]] = []
     for ch in chunks:
         if (
             merged
-            and not ch["needs_vision"]
-            and not merged[-1]["needs_vision"]
-            and not ch["tables"]
-            and not merged[-1]["tables"]
-            and len(ch["text"]) < combine_text_under_n_chars
-            and len(merged[-1]["text"]) + len(ch["text"]) + 2 <= max_characters
+            and not ch["needs_vision"] and not merged[-1]["needs_vision"]
+            and not ch["tables"] and not merged[-1]["tables"]
+            and len(ch["text"]) < combine_under
+            and len(merged[-1]["text"]) + len(ch["text"]) + 2 <= max_chars
         ):
             merged[-1]["text"] = f"{merged[-1]['text']}\n\n{ch['text']}".strip()
         else:
@@ -663,477 +633,134 @@ def _chunk_elements_by_title(
     return merged
 
 
-def _ingest_lightweight_source(
-    doc: dict[str, Any],
-    settings: dict[str, Any],
-    api_key: str,
-    emit: Callable[..., None],
-    update_summarised: Callable[[int], None],
-) -> list[dict[str, Any]]:
-    """Low-RAM ingestion path with TRUE table extraction (pdfplumber), title chunking, & Gemini Vision."""
-    stype = doc["source_type"].lower()
-    src = doc["source_location"]
-    max_chars = int(settings.get("max_characters", DEFAULT_MAX_CHARS))
-    new_after_chars = int(settings.get("new_after_n_chars", DEFAULT_NEW_AFTER_N_CHARS))
-    combine_under_chars = int(settings.get("combine_text_under_n_chars", DEFAULT_COMBINE_UNDER_N_CHARS))
-    chat_model = settings.get("chat_model", DEFAULT_CHAT_MODEL)
-    delay = float(settings.get("request_delay_seconds", 1.5))
+# ==============================================================================
+# 4. Lightweight Non-PDF Parsers (DOCX, CSV, URL)
+# ==============================================================================
 
-    raw_items: list[dict[str, Any]] = []
-    element_count = 0
-
-    if stype == "pdf":
-        file_path = Path(src)
-        if not file_path.exists():
-            raise FileNotFoundError(f"PDF not found at: {file_path}")
-
-        # Step 1: Partition into atomic Title / Text / Table / Vision elements via pdfplumber
-        elements, table_count, vision_total = _extract_pdf_elements_with_pdfplumber(file_path)
-        element_count = len(elements)
-        emit(
-            "partitioning",
-            "completed",
-            f"Extracted {element_count} elements with pdfplumber "
-            f"({table_count} table{'s' if table_count != 1 else ''}, "
-            f"{vision_total} scanned/visual page{'s' if vision_total != 1 else ''} for Gemini Vision)",
-            element_count=element_count,
-        )
-
-        # Step 2: Semantic title-based chunking (matching Unstructured chunk_by_title rules)
-        raw_items = _chunk_elements_by_title(
-            elements,
-            max_characters=max_chars,
-            new_after_n_chars=new_after_chars,
-            combine_text_under_n_chars=combine_under_chars,
-        )
-        if not raw_items:
-            raise ValueError("No readable content was extracted from this PDF.")
-
-        table_chunks_count = sum(1 for c in raw_items if c["tables"])
-        emit(
-            "chunking",
-            "completed",
-            f"Created {len(raw_items)} title-based chunks "
-            f"({table_chunks_count} with HTML tables, max {max_chars} chars)",
-            chunk_count=len(raw_items),
-            summarised_count=0,
-        )
-
-        # Step 3: Gemini Vision OCR on scanned/image pages + AI summaries on ALL table chunks
-        processed: list[dict[str, Any]] = []
-        total_chunks = len(raw_items)
-        vision_pages = 0
-        ai_table_count = 0
-
-        for idx, item in enumerate(raw_items):
-            cur = idx + 1
-            if item["needs_vision"]:
-                emit(
-                    "summarisation",
-                    "in_progress",
-                    f"Processing chunk {cur}/{total_chunks} (Gemini Vision on Page {item['page_number']}...)",
-                    summarised_count=idx,
-                )
-                try:
-                    img_b64 = _render_pdf_page_jpeg_b64(file_path, item["page_index"])
-                    vision_text, tables_html = _transcribe_page_with_gemini(
-                        img_b64, item["page_number"], chat_model=chat_model, api_key=api_key
-                    )
-                    item_types = ["text", "image"]
-                    if tables_html:
-                        item_types.append("table")
-                    combined_raw = (
-                        f"{item['text']}\n\n{vision_text}".strip() if item["text"] else vision_text
-                    )
-                    processed.append(
-                        {
-                            "id": str(uuid.uuid4()),
-                            "chunk_index": idx,
-                            "page_number": item["page_number"],
-                            "types": item_types,
-                            "enhanced_content": vision_text or combined_raw,
-                            "raw_text": combined_raw,
-                            "tables_html": tables_html,
-                            "images_base64": [img_b64],
-                            "has_ai_summary": True,
-                        }
-                    )
-                    vision_pages += 1
-                    if delay > 0:
-                        time.sleep(delay)
-                except Exception as exc:
-                    fallback = item["text"] or f"[Page {item['page_number']} image analysis failed: {exc}]"
-                    processed.append(
-                        {
-                            "id": str(uuid.uuid4()),
-                            "chunk_index": idx,
-                            "page_number": item["page_number"],
-                            "types": ["text"],
-                            "enhanced_content": fallback,
-                            "raw_text": fallback,
-                            "tables_html": [],
-                            "images_base64": [],
-                            "has_ai_summary": False,
-                        }
-                    )
-            elif item["tables"]:
-                emit(
-                    "summarisation",
-                    "in_progress",
-                    f"Processing chunk {cur}/{total_chunks} (AI summary for Table on Page {item['page_number']}...)",
-                    summarised_count=idx,
-                )
-                enhanced = create_ai_enhanced_summary(
-                    item["text"], item["tables"], [], chat_model=chat_model, api_key=api_key
-                )
-                ai_table_count += 1
-                if delay > 0:
-                    time.sleep(delay)
-                processed.append(
-                    {
-                        "id": str(uuid.uuid4()),
-                        "chunk_index": idx,
-                        "page_number": item["page_number"],
-                        "types": item["types"],
-                        "enhanced_content": enhanced,
-                        "raw_text": item["text"],
-                        "tables_html": item["tables"],
-                        "images_base64": [],
-                        "has_ai_summary": True,
-                    }
-                )
-            else:
-                emit(
-                    "summarisation",
-                    "in_progress",
-                    f"Processing chunk {cur}/{total_chunks} (text chunk)",
-                    summarised_count=idx,
-                )
-                processed.append(
-                    {
-                        "id": str(uuid.uuid4()),
-                        "chunk_index": idx,
-                        "page_number": item["page_number"],
-                        "types": ["text"],
-                        "enhanced_content": item["text"],
-                        "raw_text": item["text"],
-                        "tables_html": [],
-                        "images_base64": [],
-                        "has_ai_summary": False,
-                    }
-                )
-            update_summarised(cur)
-
-        emit(
-            "summarisation",
-            "completed",
-            f"Processed {total_chunks}/{total_chunks} chunks "
-            f"({ai_table_count} table summaries, {vision_pages} Gemini Vision pages)",
-            summarised_count=total_chunks,
-        )
-        return processed
+def _extract_non_pdf_items(stype: str, src: str, max_chars: int) -> tuple[list[dict[str, Any]], str]:
+    path = Path(src)
+    items: list[dict[str, Any]] = []
 
     if stype == "docx":
-        import docx as python_docx
+        import docx
 
-        file_path = Path(src)
-        if not file_path.exists():
-            raise FileNotFoundError(f"DOCX not found at: {file_path}")
-        d = python_docx.Document(str(file_path))
-        paragraphs = [p.text.strip() for p in d.paragraphs if p.text and p.text.strip()]
-        tables_html: list[str] = []
+        d = docx.Document(str(path))
+        paragraphs = [p.text.strip() for p in d.paragraphs if p.text.strip()]
+        for piece in _split_text("\n\n".join(paragraphs), max_chars):
+            items.append({"page_number": 1, "text": piece, "tables": [], "needs_vision": False, "types": ["text"]})
         for tbl in d.tables:
-            rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
-            if not rows:
-                continue
-            thead = "<thead><tr>" + "".join(f"<th>{html.escape(c)}</th>" for c in rows[0]) + "</tr></thead>"
-            tbody = "".join(
-                "<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>"
-                for r in rows[1:]
-            )
-            tables_html.append(f"<table>{thead}<tbody>{tbody}</tbody></table>")
-        element_count = len(paragraphs) + len(tables_html)
-        emit("partitioning", "completed", f"Extracted {len(paragraphs)} paragraphs & {len(tables_html)} tables (python-docx)", element_count=element_count)
+            t_html, t_text = _rows_to_html_table([[c.text.strip() for c in r.cells] for r in tbl.rows], validate_2d=False)
+            if t_html:
+                items.append({"page_number": 1, "text": t_text, "tables": [t_html], "needs_vision": False, "types": ["text", "table"]})
+        return items, f"Extracted {len(paragraphs)} paragraphs & {len(d.tables)} tables"
 
-        for piece in _split_text_to_chunks("\n\n".join(paragraphs), max_chars=max_chars):
-            raw_items.append({"text": piece, "tables": [], "types": ["text"]})
-        for t_i, t_html in enumerate(tables_html, start=1):
-            raw_items.append({"text": f"Table {t_i}:\n{re.sub('<[^>]+>', ' ', t_html)}", "tables": [t_html], "types": ["text", "table"]})
-
-    elif stype == "csv":
-        file_path = Path(src)
-        if not file_path.exists():
-            raise FileNotFoundError(f"CSV not found at: {file_path}")
-        with open(file_path, "r", encoding="utf-8", errors="replace", newline="") as f:
-            all_rows = list(csv.reader(f))
-        if not all_rows:
+    if stype == "csv":
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+            rows = list(csv.reader(f))
+        if not rows:
             raise ValueError("CSV file is empty.")
-        header = all_rows[0]
-        data_rows = all_rows[1:]
-        batch_rows = 40
-        element_count = len(data_rows) or 1
-        for start in range(0, max(1, len(data_rows)), batch_rows):
-            chunk_rows = data_rows[start : start + batch_rows]
-            thead = "<thead><tr>" + "".join(f"<th>{html.escape(c)}</th>" for c in header) + "</tr></thead>"
-            tbody = "".join(
-                "<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in r) + "</tr>"
-                for r in chunk_rows
-            )
-            t_html = f"<table>{thead}<tbody>{tbody}</tbody></table>"
-            raw_lines = [", ".join(header)] + [", ".join(r) for r in chunk_rows]
-            raw_items.append({"text": "\n".join(raw_lines), "tables": [t_html], "types": ["text", "table"]})
-        emit("partitioning", "completed", f"Parsed {len(data_rows)} CSV rows into {len(raw_items)} table chunk(s)", element_count=element_count)
+        header, data = rows[0], rows[1:]
+        for start in range(0, max(1, len(data)), CSV_ROWS_PER_CHUNK):
+            batch = [header] + data[start : start + CSV_ROWS_PER_CHUNK]
+            t_html, t_text = _rows_to_html_table(batch, validate_2d=False)
+            items.append({"page_number": 1, "text": t_text, "tables": [t_html] if t_html else [], "needs_vision": False, "types": ["text", "table"]})
+        return items, f"Parsed {len(data)} CSV rows into {len(items)} table chunk(s)"
 
-    elif stype == "url":
+    if stype == "url":
         from bs4 import BeautifulSoup
 
-        raw_html = _fetch_url_html(src)
-        soup = BeautifulSoup(raw_html, "html.parser")
+        soup = BeautifulSoup(_fetch_url_html(src), "html.parser")
         for tag in soup(["script", "style", "noscript", "svg", "nav", "footer"]):
             tag.decompose()
-        tables_html = [str(t) for t in soup.find_all("table")[:10]]
-        page_text = soup.get_text(separator="\n", strip=True)
-        if not page_text:
+        tables = [str(t) for t in soup.find_all("table")[:MAX_URL_TABLES]]
+        text = soup.get_text(separator="\n", strip=True)
+        if not text:
             raise ValueError("No readable text found at this URL.")
-        element_count = len(page_text.splitlines())
-        emit("partitioning", "completed", f"Extracted {element_count} lines & {len(tables_html)} tables from webpage", element_count=element_count)
-        for piece in _split_text_to_chunks(page_text, max_chars=max_chars):
-            raw_items.append({"text": piece, "tables": [], "types": ["text"]})
-        for t_html in tables_html:
-            raw_items.append({"text": re.sub("<[^>]+>", " ", t_html)[:max_chars], "tables": [t_html], "types": ["text", "table"]})
-    else:
-        raise ValueError(f"Unsupported source type: {stype}")
+        for piece in _split_text(text, max_chars):
+            items.append({"page_number": 1, "text": piece, "tables": [], "needs_vision": False, "types": ["text"]})
+        for t_html in tables:
+            items.append({"page_number": 1, "text": re.sub("<[^>]+>", " ", t_html)[:max_chars], "tables": [t_html], "needs_vision": False, "types": ["text", "table"]})
+        return items, f"Extracted {len(text.splitlines())} lines & {len(tables)} tables from webpage"
 
-    if not raw_items:
-        raise ValueError("No readable content was extracted from this source.")
+    raise ValueError(f"Unsupported source type: {stype}")
 
-    emit("chunking", "completed", f"Created {len(raw_items)} chunks (lightweight mode)", chunk_count=len(raw_items), summarised_count=0)
 
-    processed = []
-    total_chunks = len(raw_items)
-    ai_count = 0
-    for idx, item in enumerate(raw_items):
-        cur = idx + 1
-        has_tables = bool(item["tables"])
-        emit(
-            "summarisation",
-            "in_progress",
-            f"Processing chunk {cur}/{total_chunks}" + (" (creating Gemini summary...)" if has_tables else " (text only)"),
-            summarised_count=idx,
-        )
-        if has_tables:
-            enhanced = create_ai_enhanced_summary(item["text"], item["tables"], [], chat_model=chat_model, api_key=api_key)
-            ai_count += 1
-            if delay > 0:
-                time.sleep(delay)
-        else:
-            enhanced = item["text"]
-        processed.append(
-            {
-                "id": str(uuid.uuid4()),
-                "chunk_index": idx,
-                "page_number": 1,
-                "types": item["types"],
-                "enhanced_content": enhanced,
-                "raw_text": item["text"],
-                "tables_html": item["tables"],
-                "images_base64": [],
-                "has_ai_summary": has_tables,
-            }
-        )
-        update_summarised(cur)
-
-    emit("summarisation", "completed", f"Processed {total_chunks}/{total_chunks} chunks ({ai_count} AI-enhanced)", summarised_count=total_chunks)
-    return processed
-
+# ==============================================================================
+# 5. Optional Local Unstructured hi_res Path
+# ==============================================================================
 
 def _has_unstructured() -> bool:
-    try:
-        import importlib.util
-
-        return importlib.util.find_spec("unstructured") is not None
-    except Exception:
-        return False
+    return importlib.util.find_spec("unstructured") is not None
 
 
-# -------------------- Unstructured Source Partitioning (Local hi_res) --------------------
-
-def _csv_to_html_table(file_path: Path, max_rows: int = 200) -> str:
-    rows: list[list[str]] = []
-    with open(file_path, "r", encoding="utf-8", errors="replace", newline="") as f:
-        reader = csv.reader(f)
-        for idx, row in enumerate(reader):
-            if idx > max_rows:
-                break
-            rows.append(row)
-    if not rows:
-        return ""
-    header = rows[0]
-    body = rows[1:]
-    thead = "<thead><tr>" + "".join(f"<th>{html.escape(c)}</th>" for c in header) + "</tr></thead>"
-    tbody_rows = [
-        "<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in row) + "</tr>"
-        for row in body
-    ]
-    return "<table>" + thead + "<tbody>" + "".join(tbody_rows) + "</tbody></table>"
-
-
-def _fetch_url_html(url: str, timeout: int = 20) -> str:
-    import requests
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
-        )
-    }
-    resp = requests.get(url, headers=headers, timeout=timeout)
-    resp.raise_for_status()
-    return resp.text
-
-
-def partition_source(source_type: str, source_location: str) -> tuple[list[Any], str]:
-    """Partition PDF, DOCX, CSV, or website URL into Unstructured elements.
-
-    Returns (elements, note_message).
-    """
-    note = ""
-    stype = source_type.lower()
+def _run_unstructured_parse(stype: str, src: str, settings: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """Partition and chunk using local Unstructured.io libraries (high-RAM mode)."""
+    from unstructured.chunking.title import chunk_by_title
 
     if stype == "pdf":
-        file_path = Path(source_location)
-        if not file_path.exists():
-            raise FileNotFoundError(f"PDF not found at: {file_path}")
         from unstructured.partition.pdf import partition_pdf
 
         try:
             elements = partition_pdf(
-                filename=str(file_path),
+                filename=src,
                 strategy="hi_res",
                 infer_table_structure=True,
                 extract_image_block_types=["Image"],
                 extract_image_block_to_payload=True,
             )
-            note = f"Extracted {len(elements)} elements using hi_res strategy"
-        except Exception as hi_res_err:
-            # Graceful fallback if Poppler/Tesseract/models fail on a given PDF
-            elements = partition_pdf(filename=str(file_path), strategy="fast")
-            note = (
-                f"Extracted {len(elements)} elements using fast fallback "
-                f"(hi_res unavailable: {str(hi_res_err)[:140]})"
-            )
-        return elements, note
-
-    if stype == "docx":
-        file_path = Path(source_location)
-        if not file_path.exists():
-            raise FileNotFoundError(f"DOCX not found at: {file_path}")
+        except Exception:
+            elements = partition_pdf(filename=src, strategy="fast")
+    elif stype == "docx":
         from unstructured.partition.docx import partition_docx
 
-        elements = partition_docx(
-            filename=str(file_path),
-            infer_table_structure=True,
-        )
-        return elements, f"Extracted {len(elements)} elements from DOCX"
+        elements = partition_docx(filename=src, infer_table_structure=True)
+    elif stype == "csv":
+        from unstructured.partition.csv import partition_csv
 
-    if stype == "csv":
-        file_path = Path(source_location)
-        if not file_path.exists():
-            raise FileNotFoundError(f"CSV not found at: {file_path}")
-        try:
-            from unstructured.partition.csv import partition_csv
-
-            elements = partition_csv(filename=str(file_path))
-            note = f"Extracted {len(elements)} table elements from CSV"
-        except Exception:
-            from unstructured.documents.elements import Table
-
-            table_html = _csv_to_html_table(file_path)
-            raw_text = file_path.read_text(encoding="utf-8", errors="replace")
-            el = Table(text=raw_text[:20000])
-            el.metadata.text_as_html = table_html
-            elements = [el]
-            note = "Parsed CSV directly into structured HTML table"
-        return elements, note
-
-    if stype == "url":
+        elements = partition_csv(filename=src)
+    elif stype == "url":
         from unstructured.partition.html import partition_html
 
-        raw_html = _fetch_url_html(source_location)
-        elements = partition_html(text=raw_html, skip_headers_and_footers=True)
-        return elements, f"Extracted {len(elements)} elements from webpage"
+        elements = partition_html(text=_fetch_url_html(src), skip_headers_and_footers=True)
+    else:
+        raise ValueError(f"Unsupported source type: {stype}")
 
-    raise ValueError(f"Unsupported source type: {source_type}")
-
-
-# -------------------- Chunking & Multimodal Analysis --------------------
-
-def create_chunks(
-    elements: list[Any],
-    max_characters: int = DEFAULT_MAX_CHARS,
-    new_after_n_chars: int = DEFAULT_NEW_AFTER_N_CHARS,
-    combine_text_under_n_chars: int = DEFAULT_COMBINE_UNDER_N_CHARS,
-) -> list[Any]:
-    from unstructured.chunking.title import chunk_by_title
-
-    return chunk_by_title(
+    raw_chunks = chunk_by_title(
         elements,
-        max_characters=int(max_characters),
-        new_after_n_chars=int(new_after_n_chars),
-        combine_text_under_n_chars=int(combine_text_under_n_chars),
+        max_characters=int(settings.get("max_characters", DEFAULT_MAX_CHARS)),
+        new_after_n_chars=int(settings.get("new_after_n_chars", DEFAULT_NEW_AFTER_N_CHARS)),
+        combine_text_under_n_chars=int(settings.get("combine_text_under_n_chars", DEFAULT_COMBINE_UNDER_N_CHARS)),
     )
 
+    items: list[dict[str, Any]] = []
+    for ch in raw_chunks:
+        meta = getattr(ch, "metadata", None)
+        page_num = getattr(meta, "page_number", None) if meta else None
+        tables: list[str] = []
+        images: list[str] = []
+        for el in (getattr(meta, "orig_elements", None) or []) if meta else []:
+            em = getattr(el, "metadata", None)
+            if page_num is None and em:
+                page_num = getattr(em, "page_number", None)
+            if type(el).__name__ == "Table":
+                tables.append(getattr(em, "text_as_html", None) or getattr(el, "text", ""))
+            elif type(el).__name__ == "Image" and getattr(em, "image_base64", None):
+                images.append(em.image_base64)
+        types = ["text"] + (["table"] if tables else []) + (["image"] if images else [])
+        items.append({
+            "page_number": page_num,
+            "text": getattr(ch, "text", str(ch)),
+            "tables": [t for t in tables if t],
+            "images": images,
+            "needs_vision": False,
+            "types": types,
+        })
+    return items, len(elements)
 
-def separate_content_types(chunk: Any) -> dict[str, Any]:
-    """Analyze text, tables, images, and page number inside a chunk."""
-    content_data: dict[str, Any] = {
-        "text": getattr(chunk, "text", str(chunk)),
-        "tables": [],
-        "images": [],
-        "types": ["text"],
-        "page_number": None,
-    }
 
-    metadata = getattr(chunk, "metadata", None)
-    if metadata is not None:
-        content_data["page_number"] = getattr(metadata, "page_number", None)
-
-        orig_elements = getattr(metadata, "orig_elements", None) or []
-        for element in orig_elements:
-            element_type = type(element).__name__
-            el_meta = getattr(element, "metadata", None)
-
-            if content_data["page_number"] is None and el_meta is not None:
-                content_data["page_number"] = getattr(el_meta, "page_number", None)
-
-            if element_type == "Table":
-                content_data["types"].append("table")
-                table_html = getattr(el_meta, "text_as_html", None) or getattr(element, "text", "")
-                if table_html:
-                    content_data["tables"].append(table_html)
-
-            elif element_type == "Image":
-                img_b64 = getattr(el_meta, "image_base64", None)
-                if img_b64:
-                    content_data["types"].append("image")
-                    content_data["images"].append(img_b64)
-
-        # Standalone Table chunk (e.g., CSV or large table)
-        if type(chunk).__name__ == "Table" and not content_data["tables"]:
-            table_html = getattr(metadata, "text_as_html", None) or content_data["text"]
-            content_data["types"].append("table")
-            content_data["tables"].append(table_html)
-
-    # Deduplicate preserving display order: text, table, image
-    seen = set()
-    ordered_types: list[str] = []
-    for t in content_data["types"]:
-        if t not in seen:
-            seen.add(t)
-            ordered_types.append(t)
-    content_data["types"] = ordered_types
-    return content_data
-
+# ==============================================================================
+# 6. AI Summarisation & Vector Store (ChromaDB)
+# ==============================================================================
 
 def create_ai_enhanced_summary(
     text: str,
@@ -1142,72 +769,33 @@ def create_ai_enhanced_summary(
     chat_model: str = DEFAULT_CHAT_MODEL,
     api_key: str | None = None,
 ) -> str:
-    """Create searchable AI summary for mixed-content chunks using Google Gemini."""
+    """Create a rich, searchable description for chunks containing tables or images."""
     from langchain_core.messages import HumanMessage
 
     try:
         llm = get_gemini_llm(model_name=chat_model, temperature=0, api_key=api_key)
-
-        prompt_text = f"""You are creating a searchable description for document content retrieval.
-
-CONTENT TO ANALYZE:
-TEXT CONTENT:
-{text}
-
-"""
-        if tables:
-            prompt_text += "TABLES:\n"
-            for i, table in enumerate(tables):
-                prompt_text += f"Table {i + 1}:\n{table}\n\n"
-
-        prompt_text += """YOUR TASK:
-Generate a comprehensive, searchable description that covers:
-
-1. Key facts, numbers, and data points from text and tables
-2. Main topics and concepts discussed
-3. Questions this content could answer
-4. Visual content analysis (charts, diagrams, patterns in images)
-5. Alternative search terms users might use
-
-Make it detailed and searchable - prioritize findability over brevity.
-
-SEARCHABLE DESCRIPTION:"""
-
-        message_content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-        for image_base64 in images:
-            message_content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"},
-                }
-            )
-
-        response = invoke_with_retry(llm, [HumanMessage(content=message_content)])
-        return extract_response_text(response)
+        table_block = "".join(f"\nTable {i + 1}:\n{t}\n" for i, t in enumerate(tables))
+        prompt = (
+            "Write a detailed, searchable summary for document retrieval covering "
+            "key facts, numbers, topics, questions answered, and visual/table details.\n\n"
+            f"TEXT:\n{text}\n{table_block}\nSUMMARY:"
+        )
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for b64 in images:
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+        return extract_response_text(invoke_with_retry(llm, [HumanMessage(content=content)]))
     except Exception:
-        summary = f"{text[:300]}..." if len(text) > 300 else text
-        if tables:
-            summary += f" [Contains {len(tables)} table(s)]"
-        if images:
-            summary += f" [Contains {len(images)} image(s)]"
-        return summary
+        fallback = f"{text[:300]}..." if len(text) > 300 else text
+        return f"{fallback} [Tables: {len(tables)}, Images: {len(images)}]"
 
 
-# -------------------- Vector Store --------------------
-
-def get_vector_store(
-    project_id: str,
-    embedding_model: str = DEFAULT_EMBEDDING_MODEL,
-    api_key: str | None = None,
-):
+def get_vector_store(project_id: str, embedding_model: str = DEFAULT_EMBEDDING_MODEL, api_key: str | None = None):
     from langchain_chroma import Chroma
 
-    persist_dir = get_project_chroma_dir(project_id)
-    embeddings = get_gemini_embeddings(model_name=embedding_model, api_key=api_key)
     return Chroma(
         collection_name=f"project_{project_id.replace('-', '_')}",
-        embedding_function=embeddings,
-        persist_directory=str(persist_dir),
+        embedding_function=get_gemini_embeddings(model_name=embedding_model, api_key=api_key),
+        persist_directory=str(get_project_chroma_dir(project_id)),
         collection_metadata={"hnsw:space": "cosine"},
     )
 
@@ -1218,21 +806,17 @@ def delete_document_vectors(
     embedding_model: str = DEFAULT_EMBEDDING_MODEL,
     api_key: str | None = None,
 ) -> None:
-    """Best-effort removal of a document's vectors from ChromaDB."""
     try:
         persist_dir = get_project_chroma_dir(project_id)
-        if not any(persist_dir.iterdir()):
-            return
-        store = get_vector_store(project_id, embedding_model=embedding_model, api_key=api_key)
-        store.delete(where={"document_id": document_id})
+        if any(persist_dir.iterdir()):
+            get_vector_store(project_id, embedding_model=embedding_model, api_key=api_key).delete(
+                where={"document_id": document_id}
+            )
     except Exception:
         pass
 
 
 def delete_project_storage(project_id: str) -> None:
-    """Delete uploaded files and ChromaDB directory for a project."""
-    from config import CHROMA_DIR, UPLOADS_DIR
-
     for folder in (UPLOADS_DIR / project_id, CHROMA_DIR / f"project_{project_id}"):
         if folder.exists():
             shutil.rmtree(folder, ignore_errors=True)
@@ -1244,24 +828,19 @@ def _embed_and_store_batches(
     doc_name: str,
     chunks: list[dict[str, Any]],
     embedding_model: str = DEFAULT_EMBEDDING_MODEL,
-    batch_size: int = 40,
     on_batch: Callable[[int, int], None] | None = None,
     api_key: str | None = None,
 ) -> int:
-    """Embed and store chunks in ChromaDB in rate-limit-safe batches with retry."""
+    """Embed chunks in paced batches to respect Gemini free-tier rate limits."""
     from langchain_core.documents import Document
 
-    delete_document_vectors(
-        project_id, document_id, embedding_model=embedding_model, api_key=api_key
-    )
+    delete_document_vectors(project_id, document_id, embedding_model=embedding_model, api_key=api_key)
     store = get_vector_store(project_id, embedding_model=embedding_model, api_key=api_key)
-
     total = len(chunks)
-    retry_tokens = ("429", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED")
 
-    for start in range(0, total, batch_size):
-        batch = chunks[start : start + batch_size]
-        lc_docs = [
+    for start in range(0, total, EMBED_BATCH_SIZE):
+        batch = chunks[start : start + EMBED_BATCH_SIZE]
+        docs = [
             Document(
                 page_content=c["enhanced_content"],
                 metadata={
@@ -1279,25 +858,23 @@ def _embed_and_store_batches(
 
         for attempt in range(5):
             try:
-                store.add_documents(documents=lc_docs, ids=ids)
+                store.add_documents(documents=docs, ids=ids)
                 break
             except Exception as exc:
-                err_str = str(exc).upper()
-                if attempt < 4 and any(tok in err_str for tok in retry_tokens):
-                    # Free-tier embed quota is 100 req/min, so wait generously before retrying
-                    wait_s = 65.0 if "PERMINUTE" in err_str or "MINUTE" in err_str or "RESOURCE_EXHAUSTED" in err_str else 10.0 * (2 ** attempt)
+                err = str(exc).upper()
+                if attempt < 4 and any(tok in err for tok in RETRY_TOKENS):
+                    wait_s = EMBED_QUOTA_WAIT_S if ("MINUTE" in err or "RESOURCE_EXHAUSTED" in err) else 10.0 * (2 ** attempt)
                     if on_batch:
                         on_batch(start, total)
                     time.sleep(wait_s)
                 else:
                     raise
 
-        done = min(start + batch_size, total)
+        done = min(start + EMBED_BATCH_SIZE, total)
         if on_batch:
             on_batch(done, total)
-        # Keep comfortably under Gemini free-tier 100 embed requests/min
         if done < total:
-            time.sleep(28.0)
+            time.sleep(EMBED_BATCH_PAUSE_S)
 
     return total
 
@@ -1307,60 +884,54 @@ def vectorize_saved_chunks(
     on_progress: ProgressCallback | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
-    """Re-run only the vectorization step using chunks already stored in SQLite."""
+    """Retry only embedding/ChromaDB storage using chunks already saved in SQLite."""
     resolved_key = _require_api_key(api_key)
     doc = db.get_document(document_id)
     if not doc:
         raise ValueError(f"Document {document_id} not found.")
     project = db.get_project(doc["project_id"])
-    if not project:
-        raise ValueError(f"Project {doc['project_id']} not found.")
     chunks = db.list_chunks(document_id)
-    if not chunks:
-        raise ValueError("No saved chunks found for this document. Run full pipeline first.")
+    if not project or not chunks:
+        raise ValueError("No saved chunks found. Run the full pipeline first.")
 
-    embedding_model = project["settings"].get("embedding_model", DEFAULT_EMBEDDING_MODEL)
-    step_states = dict(doc.get("step_states") or {})
+    emb_model = project["settings"].get("embedding_model", DEFAULT_EMBEDDING_MODEL)
+    steps = dict(doc.get("step_states") or {})
 
-    def emit(status: str, message: str, error_message: str = "") -> None:
-        step_states["vectorization"] = {"status": status, "message": message}
+    def emit(status: str, message: str, err: str = "") -> None:
+        steps["vectorization"] = {"status": status, "message": message}
         doc_status = "ready" if status == "completed" else ("failed" if status == "failed" else "processing")
-        db.update_document_progress(
-            document_id,
-            status=doc_status,
-            current_step="vectorization",
-            step_states=step_states,
-            error_message=error_message,
-        )
+        db.update_document_progress(document_id, status=doc_status, current_step="vectorization", step_states=steps, error_message=err)
         if on_progress:
             on_progress("vectorization", {"status": status, "message": message})
 
     try:
-        emit("in_progress", f"Embedding {len(chunks)} chunks in batches with {embedding_model}...")
+        emit("in_progress", f"Embedding {len(chunks)} chunks with {emb_model}...")
         _embed_and_store_batches(
             project_id=project["id"],
             document_id=document_id,
             doc_name=doc["name"],
             chunks=chunks,
-            embedding_model=embedding_model,
-            on_batch=lambda d, t: emit("in_progress", f"Embedded {d}/{t} chunks with {embedding_model}..."),
+            embedding_model=emb_model,
+            on_batch=lambda d, t: emit("in_progress", f"Embedded {d}/{t} chunks..."),
             api_key=resolved_key,
         )
-        emit("completed", f"Stored {len(chunks)} embedded chunks in local ChromaDB")
+        emit("completed", f"Stored {len(chunks)} embedded chunks in ChromaDB")
         return db.get_document(document_id) or doc
     except Exception as exc:
-        emit("failed", str(exc), error_message=str(exc))
+        emit("failed", str(exc), err=str(exc))
         raise
 
 
-# -------------------- Full Ingestion Orchestrator --------------------
+# ==============================================================================
+# 7. Public Pipeline Entrypoints
+# ==============================================================================
 
 def ingest_document(
     document_id: str,
     on_progress: ProgressCallback | None = None,
     api_key: str | None = None,
 ) -> dict[str, Any]:
-    """Run the full 6-step multimodal RAG pipeline for a queued document."""
+    """Run the full multimodal RAG ingestion pipeline for a queued document."""
     resolved_key = _require_api_key(api_key)
     doc = db.get_document(document_id)
     if not doc:
@@ -1370,179 +941,132 @@ def ingest_document(
         raise ValueError(f"Project {doc['project_id']} not found.")
 
     settings = project["settings"]
+    stype = doc["source_type"].lower()
+    src = doc["source_location"]
+    max_chars = int(settings.get("max_characters", DEFAULT_MAX_CHARS))
+    new_after = int(settings.get("new_after_n_chars", DEFAULT_NEW_AFTER_N_CHARS))
+    combine_under = int(settings.get("combine_text_under_n_chars", DEFAULT_COMBINE_UNDER_N_CHARS))
     chat_model = settings.get("chat_model", DEFAULT_CHAT_MODEL)
-    embedding_model = settings.get("embedding_model", DEFAULT_EMBEDDING_MODEL)
+    emb_model = settings.get("embedding_model", DEFAULT_EMBEDDING_MODEL)
     delay = float(settings.get("request_delay_seconds", 1.5))
-    pdf_parser_mode = settings.get("pdf_parser_mode", default_pdf_parser_mode())
+    parser_mode = settings.get("pdf_parser_mode", default_pdf_parser_mode())
 
-    step_states = dict(doc.get("step_states") or {})
-    for key in ("upload", "queued"):
-        step_states.setdefault(key, {"status": "completed", "message": "Completed"})
+    steps = dict(doc.get("step_states") or {})
+    steps.setdefault("upload", {"status": "completed", "message": "Completed"})
+    steps.setdefault("queued", {"status": "completed", "message": "Completed"})
 
     def emit(step: str, status: str, message: str, **extra: Any) -> None:
-        step_states[step] = {"status": status, "message": message}
-        doc_status = "processing"
-        if status == "failed":
-            doc_status = "failed"
-        elif step == "vectorization" and status == "completed":
-            doc_status = "ready"
-        db.update_document_progress(
-            document_id,
-            status=doc_status,
-            current_step=step,
-            step_states=step_states,
-            **extra,
-        )
+        steps[step] = {"status": status, "message": message}
+        doc_status = "failed" if status == "failed" else ("ready" if step == "vectorization" and status == "completed" else "processing")
+        db.update_document_progress(document_id, status=doc_status, current_step=step, step_states=steps, **extra)
         if on_progress:
             on_progress(step, {"status": status, "message": message, **extra})
 
     try:
-        use_lightweight = (
-            (doc["source_type"].lower() == "pdf" and pdf_parser_mode == "gemini_vision")
-            or not _has_unstructured()
-        )
+        # Step 1 & 2: Parse into elements and group into semantic chunks
+        emit("partitioning", "in_progress", f"Extracting elements from {stype.upper()}...")
+        use_hi_res = parser_mode == "hi_res" and _has_unstructured()
 
-        if use_lightweight:
-            emit("partitioning", "in_progress", f"Extracting {doc['source_type'].upper()} in lightweight mode...")
-            processed_chunks = _ingest_lightweight_source(
-                doc=doc,
-                settings=settings,
-                api_key=resolved_key,
-                emit=emit,
-                update_summarised=lambda n: db.update_document_progress(document_id, summarised_count=n),
-            )
-        else:
-            # 1. Partitioning (Unstructured hi_res)
-            emit("partitioning", "in_progress", f"Extracting elements from {doc['source_type'].upper()} source...")
+        if use_hi_res:
             try:
-                elements, note = partition_source(doc["source_type"], doc["source_location"])
-                if not elements:
-                    raise ValueError("No readable content was extracted from this source.")
-                emit("partitioning", "completed", note, element_count=len(elements))
-
-                # 2. Chunking
-                emit("chunking", "in_progress", "Creating title-based semantic chunks...")
-                raw_chunks = create_chunks(
-                    elements,
-                    max_characters=settings.get("max_characters", DEFAULT_MAX_CHARS),
-                    new_after_n_chars=settings.get("new_after_n_chars", DEFAULT_NEW_AFTER_N_CHARS),
-                    combine_text_under_n_chars=settings.get(
-                        "combine_text_under_n_chars", DEFAULT_COMBINE_UNDER_N_CHARS
-                    ),
-                )
-                if not raw_chunks:
-                    raise ValueError("Chunking produced zero chunks.")
-                emit(
-                    "chunking",
-                    "completed",
-                    f"Created {len(raw_chunks)} chunks (max {settings.get('max_characters', DEFAULT_MAX_CHARS)} chars)",
-                    chunk_count=len(raw_chunks),
-                    summarised_count=0,
-                )
-
-                # 3. AI Summarisation (Gemini Vision for tables/images)
-                processed_chunks = []
-                total_chunks = len(raw_chunks)
-                ai_summary_count = 0
-
-                for idx, raw_chunk in enumerate(raw_chunks):
-                    current_num = idx + 1
-                    content_data = separate_content_types(raw_chunk)
-                    has_multimodal = bool(content_data["tables"] or content_data["images"])
-
-                    emit(
-                        "summarisation",
-                        "in_progress",
-                        f"Processing chunk {current_num}/{total_chunks}"
-                        + (" (creating Gemini summary...)" if has_multimodal else " (text only)"),
-                        summarised_count=idx,
-                    )
-
-                    if has_multimodal:
-                        enhanced_content = create_ai_enhanced_summary(
-                            content_data["text"],
-                            content_data["tables"],
-                            content_data["images"],
-                            chat_model=chat_model,
-                            api_key=resolved_key,
-                        )
-                        ai_summary_count += 1
-                        if delay > 0:
-                            time.sleep(delay)
-                    else:
-                        enhanced_content = content_data["text"]
-
-                    processed_chunks.append(
-                        {
-                            "id": str(uuid.uuid4()),
-                            "chunk_index": idx,
-                            "page_number": content_data["page_number"],
-                            "types": content_data["types"],
-                            "enhanced_content": enhanced_content,
-                            "raw_text": content_data["text"],
-                            "tables_html": content_data["tables"],
-                            "images_base64": content_data["images"],
-                            "has_ai_summary": has_multimodal,
-                        }
-                    )
-                    db.update_document_progress(document_id, summarised_count=current_num)
-
-                emit(
-                    "summarisation",
-                    "completed",
-                    f"Processed {total_chunks}/{total_chunks} chunks ({ai_summary_count} AI-enhanced for tables/images)",
-                    summarised_count=total_chunks,
-                )
+                raw_items, el_count = _run_unstructured_parse(stype, src, settings)
+                part_msg = f"Extracted {el_count} elements (Unstructured hi_res)"
             except (ImportError, MemoryError):
-                # Automatic safety net to lightweight Gemini Vision parser on low-RAM hosts
-                processed_chunks = _ingest_lightweight_source(
-                    doc=doc,
-                    settings=settings,
-                    api_key=resolved_key,
-                    emit=emit,
-                    update_summarised=lambda n: db.update_document_progress(document_id, summarised_count=n),
-                )
+                use_hi_res = False
 
-        # Save full multimodal chunks to SQLite
-        db.replace_document_chunks(document_id, project["id"], processed_chunks)
+        if not use_hi_res:
+            if stype == "pdf":
+                elements, tbl_n, vis_n = _extract_pdf_elements(Path(src))
+                el_count = len(elements)
+                part_msg = f"Extracted {el_count} elements ({tbl_n} tables, {vis_n} visual/scanned pages)"
+                raw_items = _chunk_by_title(elements, max_chars=max_chars, new_after=new_after, combine_under=combine_under)
+            else:
+                raw_items, part_msg = _extract_non_pdf_items(stype, src, max_chars=max_chars)
+                el_count = len(raw_items)
 
-        # 4. Vectorization & Storage in ChromaDB (batched for Gemini free-tier 100 RPM)
-        emit(
-            "vectorization",
-            "in_progress",
-            f"Generating embeddings with {embedding_model} in rate-limit-safe batches...",
-        )
+        if not raw_items:
+            raise ValueError("No readable content was extracted from this source.")
+
+        emit("partitioning", "completed", part_msg, element_count=el_count)
+        emit("chunking", "completed", f"Created {len(raw_items)} chunks (max {max_chars} chars)", chunk_count=len(raw_items), summarised_count=0)
+
+        # Step 3: Enrich visual/table chunks with Gemini Vision OCR & searchable summaries
+        processed: list[dict[str, Any]] = []
+        total = len(raw_items)
+        ai_count = 0
+
+        for idx, item in enumerate(raw_items):
+            num = idx + 1
+            tables = list(item.get("tables") or [])
+            images = list(item.get("images") or [])
+            text = item.get("text", "")
+            types = list(item.get("types") or ["text"])
+            has_ai = False
+            enhanced = text
+
+            if item.get("needs_vision"):
+                emit("summarisation", "in_progress", f"Chunk {num}/{total}: Gemini Vision on Page {item['page_number']}...", summarised_count=idx)
+                try:
+                    img_b64 = _render_pdf_page_jpeg_b64(Path(src), item["page_index"])
+                    v_text, v_tables = _transcribe_page_with_gemini(img_b64, item["page_number"], chat_model, resolved_key)
+                    images = [img_b64]
+                    tables = v_tables
+                    types = ["text", "image"] + (["table"] if v_tables else [])
+                    text = f"{text}\n\n{v_text}".strip() if text else v_text
+                    enhanced = v_text or text
+                    has_ai = True
+                    ai_count += 1
+                    if delay > 0:
+                        time.sleep(delay)
+                except Exception as exc:
+                    text = text or f"[Page {item['page_number']} vision OCR failed: {exc}]"
+                    enhanced = text
+                    types = ["text"]
+            elif tables or images:
+                emit("summarisation", "in_progress", f"Chunk {num}/{total}: creating AI summary...", summarised_count=idx)
+                enhanced = create_ai_enhanced_summary(text, tables, images, chat_model=chat_model, api_key=resolved_key)
+                has_ai = True
+                ai_count += 1
+                if delay > 0:
+                    time.sleep(delay)
+            else:
+                emit("summarisation", "in_progress", f"Chunk {num}/{total}: text chunk", summarised_count=idx)
+
+            processed.append({
+                "id": str(uuid.uuid4()),
+                "chunk_index": idx,
+                "page_number": item.get("page_number"),
+                "types": types,
+                "enhanced_content": enhanced,
+                "raw_text": text,
+                "tables_html": tables,
+                "images_base64": images,
+                "has_ai_summary": has_ai,
+            })
+            db.update_document_progress(document_id, summarised_count=num)
+
+        emit("summarisation", "completed", f"Processed {total}/{total} chunks ({ai_count} AI-enhanced)", summarised_count=total)
+
+        # Step 4: Save full multimodal chunks in SQLite and vectors in ChromaDB
+        db.replace_document_chunks(document_id, project["id"], processed)
+        emit("vectorization", "in_progress", f"Embedding {len(processed)} chunks with {emb_model}...")
         _embed_and_store_batches(
             project_id=project["id"],
             document_id=document_id,
             doc_name=doc["name"],
-            chunks=processed_chunks,
-            embedding_model=embedding_model,
-            on_batch=lambda done, total: emit(
-                "vectorization",
-                "in_progress",
-                f"Embedded {done}/{total} chunks with {embedding_model}...",
-            ),
+            chunks=processed,
+            embedding_model=emb_model,
+            on_batch=lambda d, t: emit("vectorization", "in_progress", f"Embedded {d}/{t} chunks..."),
             api_key=resolved_key,
         )
-
-        emit(
-            "vectorization",
-            "completed",
-            f"Stored {len(processed_chunks)} embedded chunks in local ChromaDB",
-            error_message="",
-        )
+        emit("vectorization", "completed", f"Stored {len(processed)} chunks in ChromaDB", error_message="")
         return db.get_document(document_id) or doc
 
     except Exception as exc:
-        err_msg = str(exc)
-        current = db.get_document(document_id)
-        failed_step = current["current_step"] if current else "partitioning"
-        emit(failed_step, "failed", err_msg, error_message=err_msg)
+        latest = db.get_document(document_id)
+        emit(latest["current_step"] if latest else "partitioning", "failed", str(exc), error_message=str(exc))
         raise
 
-
-# -------------------- Retrieval & Multimodal Answer Generation --------------------
 
 def answer_question(
     project_id: str,
@@ -1550,7 +1074,7 @@ def answer_question(
     chat_history: list[dict[str, Any]] | None = None,
     api_key: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Retrieve relevant multimodal chunks and generate a grounded answer via Gemini."""
+    """Retrieve top-k chunks from ChromaDB, load raw content from SQLite, and answer via Gemini."""
     from langchain_core.messages import HumanMessage
 
     resolved_key = _require_api_key(api_key)
@@ -1558,84 +1082,49 @@ def answer_question(
     if not project:
         raise ValueError("Project not found.")
 
+    if not any(d["status"] == "ready" for d in db.list_documents(project_id)):
+        return "No processed documents are available in this project yet. Upload a file or add a URL first.", []
+
     settings = project["settings"]
-    top_k = int(settings.get("top_k", DEFAULT_TOP_K))
-    chat_model = settings.get("chat_model", DEFAULT_CHAT_MODEL)
-    embedding_model = settings.get("embedding_model", DEFAULT_EMBEDDING_MODEL)
-
-    # Check if project has any ready documents
-    ready_docs = [d for d in db.list_documents(project_id) if d["status"] == "ready"]
-    if not ready_docs:
-        return (
-            "No processed documents are available in this project's Knowledge Base yet. "
-            "Please upload a file (PDF, DOCX, CSV) or add a website URL first.",
-            [],
-        )
-
-    store = get_vector_store(project_id, embedding_model=embedding_model, api_key=resolved_key)
-    results = store.similarity_search(query, k=top_k)
-
-    chunk_ids = [r.metadata.get("chunk_id") for r in results if r.metadata.get("chunk_id")]
-    chunks = db.get_chunks_by_ids(chunk_ids)
+    store = get_vector_store(project_id, embedding_model=settings.get("embedding_model", DEFAULT_EMBEDDING_MODEL), api_key=resolved_key)
+    results = store.similarity_search(query, k=int(settings.get("top_k", DEFAULT_TOP_K)))
+    chunks = db.get_chunks_by_ids([r.metadata["chunk_id"] for r in results if r.metadata.get("chunk_id")])
 
     if not chunks:
-        return (
-            "I don't have enough information to answer that question based on the provided documents.",
-            [],
-        )
+        return "I don't have enough information to answer that question based on the provided documents.", []
 
-    # Build recent chat context (last 6 messages)
-    history_text = ""
+    history_block = ""
     if chat_history:
-        recent = chat_history[-6:]
-        lines = []
-        for m in recent:
-            role_label = "User" if m["role"] == "user" else "Assistant"
-            lines.append(f"{role_label}: {m['content'][:500]}")
-        history_text = "RECENT CONVERSATION:\n" + "\n".join(lines) + "\n\n"
+        lines = [f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content'][:500]}" for m in chat_history[-6:]]
+        history_block = "RECENT CONVERSATION:\n" + "\n".join(lines) + "\n\n"
 
-    prompt_text = (
-        f"{history_text}"
-        f"Based on the following documents, please answer this question: {query}\n\n"
-        "CONTENT TO ANALYZE:\n"
+    doc_blocks: list[str] = []
+    images_b64: list[str] = []
+    for i, c in enumerate(chunks, start=1):
+        pg = f"Page {c['page_number']}" if c.get("page_number") else "N/A"
+        block = f"--- Document {i} ({c.get('document_name', 'Source')}, {pg}) ---\n"
+        if c["raw_text"]:
+            block += f"TEXT:\n{c['raw_text']}\n\n"
+        for j, t_html in enumerate(c.get("tables_html", []), start=1):
+            block += f"TABLE {j}:\n{t_html}\n\n"
+        doc_blocks.append(block)
+        images_b64.extend(c.get("images_base64", []))
+
+    prompt = (
+        f"{history_block}Answer this question using only the documents below: {query}\n\n"
+        f"{''.join(doc_blocks)}"
+        "Cross-check HTML tables against accompanying TEXT before deciding a value is missing. "
+        "Cite document names and page numbers. If the documents do not contain enough information, "
+        'reply: "I don\'t have enough information to answer that question based on the provided documents."'
     )
 
-    for i, chunk in enumerate(chunks):
-        page_label = f"Page {chunk['page_number']}" if chunk.get("page_number") else "N/A"
-        prompt_text += f"--- Document {i + 1} ({chunk.get('document_name', 'Source')}, {page_label}) ---\n"
-        if chunk["raw_text"]:
-            prompt_text += f"TEXT:\n{chunk['raw_text']}\n\n"
-        if chunk["tables_html"]:
-            prompt_text += "TABLES:\n"
-            for j, table in enumerate(chunk["tables_html"]):
-                prompt_text += f"Table {j + 1}:\n{table}\n\n"
-        prompt_text += "\n"
+    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    content.extend({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}} for b in images_b64)
 
-    prompt_text += (
-        "Please provide a clear, comprehensive answer using the text, tables, and images above. "
-        "Note: Extracted HTML tables may occasionally omit a cell or row—always cross-check table HTML "
-        "against the accompanying TEXT field in each document chunk before concluding a value is missing. "
-        "Cite document names and page numbers where helpful. If the documents don't contain "
-        'sufficient information to answer the question, say "I don\'t have enough information to '
-        'answer that question based on the provided documents."\n\nANSWER:'
-    )
+    llm = get_gemini_llm(model_name=settings.get("chat_model", DEFAULT_CHAT_MODEL), temperature=0, api_key=resolved_key)
+    answer_text = extract_response_text(invoke_with_retry(llm, [HumanMessage(content=content)]))
 
-    message_content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
-    for chunk in chunks:
-        for image_base64 in chunk.get("images_base64", []):
-            message_content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"},
-                }
-            )
-
-    llm = get_gemini_llm(model_name=chat_model, temperature=0, api_key=resolved_key)
-    response = invoke_with_retry(llm, [HumanMessage(content=message_content)])
-    answer_text = extract_response_text(response)
-
-    # Return compact source payload for UI citations (tables & images fetched on display if needed)
-    sources_payload = [
+    sources = [
         {
             "chunk_id": c["id"],
             "document_id": c["document_id"],
@@ -1649,4 +1138,4 @@ def answer_question(
         }
         for c in chunks
     ]
-    return answer_text, sources_payload
+    return answer_text, sources
